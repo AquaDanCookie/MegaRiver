@@ -2,6 +2,7 @@
 name = "megariver"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Fast, lightweight, customizable Rust fork of MegaBasterd with full SmartProxy, MegaCrypter, DLC/ELC, streaming, and Material 3 UI"
 license = "GPL-3.0-or-later"
 

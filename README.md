@@ -1,6 +1,28 @@
-# MegaRiver
+<p align="center">
+  <img src="assets/megariver-256.png?v=1" width="112" alt="MegaRiver icon">
+</p>
 
-MegaRiver is a native Rust fork of MegaBasterd with a customizable Material 3 desktop interface inspired by RayBurst. It compiles to a single native binary with no JVM or WebView runtime.
+<h1 align="center">MegaRiver</h1>
+
+<p align="center">
+  A native MEGA downloader for Linux, rewritten from
+  <a href="https://github.com/tonikelope/megabasterd">MegaBasterd</a> in Rust with
+  <a href="https://github.com/emilk/egui">egui</a>. It handles MEGA file and folder
+  links, MegaCrypter, DLC and ELC containers, and SmartProxy rotation around MEGA's
+  download quota, in one binary with no Java runtime.
+</p>
+
+<p align="center">
+  <img alt="Rust 1.89+" src="https://emblem.xdan.cc/badge.svg?label=rust&amp;message=1.89%2B&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=rust">
+  <img alt="Platform: Linux" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=linux">
+  <img alt="License: GPL-3.0-or-later" src="https://emblem.xdan.cc/badge.svg?label=license&amp;message=GPL-3.0-or-later&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=material-symbols:license">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot.png?v=1" alt="MegaRiver main window on first launch, with the transfer list empty">
+</p>
+
+---
 
 ## Features (MegaBasterd Parity)
 
@@ -69,6 +91,16 @@ These resolve a public MEGA folder link, and download its largest file under 40 
 MEGA_TEST_LINK='https://mega.nz/folder/...' cargo test --release -- --ignored --nocapture resolves_live_folder
 MEGA_TEST_LINK='https://mega.nz/folder/...' MEGA_TEST_OUT=/tmp/mr cargo test --release -- --ignored --nocapture live_download
 ```
+
+## Screenshots
+
+The SmartProxy page after loading TheSpeedX's public HTTP list, while the proxies are tested against MEGA:
+
+![SmartProxy page with a proxy list loaded](docs/smartproxy.png?v=1)
+
+Appearance settings: light or dark mode, accent colour, row density, corner radius and text size:
+
+![Appearance settings](docs/settings.png?v=1)
 
 ## Keyboard Shortcuts
 
