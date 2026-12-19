@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=MegaRiver
+GenericName=MEGA Download Manager
+Comment=Download, upload and stream MEGA links with SmartProxy rotation
+Exec=megariver
+TryExec=megariver
+Icon=megariver
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=mega;download;upload;proxy;megabasterd;
+StartupNotify=true
+StartupWMClass=megariver
