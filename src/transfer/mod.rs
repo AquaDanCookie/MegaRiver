@@ -1,10 +1,12 @@
 pub mod scheduler;
+pub mod upload;
 
 use crate::mega::ResolvedMegaFile;
+use crate::transfer::upload::UploadSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -12,7 +14,6 @@ use uuid::Uuid;
 pub enum TransferKind {
     Download,
     Upload,
-    Stream,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,21 +43,57 @@ impl TransferStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TransferControl {
     pub paused: Arc<AtomicBool>,
     pub cancelled: Arc<AtomicBool>,
     pub bytes_done: Arc<AtomicU64>,
+    /// The part of `bytes_done` that was already there, so it doesn't count as speed.
+    pub bytes_reused: Arc<AtomicU64>,
+    /// Goes up each time the user or the stall watchdog asks for fresh connections.
+    pub reconnects: Arc<AtomicU64>,
+    /// Open data connections right now.
+    pub connections: Arc<AtomicUsize>,
 }
 
-impl Default for TransferControl {
-    fn default() -> Self {
-        Self {
-            paused: Arc::new(AtomicBool::new(false)),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            bytes_done: Arc::new(AtomicU64::new(0)),
-        }
+impl TransferControl {
+    pub fn add_reused(&self, bytes: u64) {
+        self.bytes_reused.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes_done.fetch_add(bytes, Ordering::Relaxed);
     }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Waits while paused. Returns false once the transfer is cancelled.
+    pub async fn ready(&self) -> bool {
+        while self.is_paused() && !self.is_cancelled() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        !self.is_cancelled()
+    }
+}
+
+/// Why a queued transfer isn't starting yet, and when it will be tried again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub until: i64,
+    pub reason: String,
+}
+
+/// How a transfer task ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    Done(String),
+    Failed(String),
+    Cancelled,
+    /// Back into the queue until the wait is over.
+    Wait(Wait),
 }
 
 #[derive(Debug, Clone)]
@@ -73,18 +110,30 @@ pub struct TransferItem {
     pub active_slots: usize,
     pub configured_slots: usize,
     pub active_proxy: Option<String>,
-    pub stream_url: Option<String>,
     pub created_at: String,
     pub logs: Vec<String>,
     pub control: TransferControl,
     /// What the scheduler needs to start a download. `None` for uploads and streams, and
     /// for downloads restored from an older queue file until their link is resolved again.
     pub file: Option<ResolvedMegaFile>,
+    pub upload: Option<UploadSpec>,
+    /// Kept in the queue until the user starts it: frozen on arrival or held by hand.
+    pub held: bool,
+    pub wait: Option<Wait>,
+    pub smart_proxy: bool,
+    pub temp_dir: Option<PathBuf>,
+    /// Video badges such as `2160p` and `HLG`.
+    pub labels: Vec<String>,
+    pub report: Option<String>,
+    pub remote: Option<String>,
+    pub public_link: Option<String>,
     last_sampled_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTransferEntry {
+    #[serde(default)]
+    pub id: Option<Uuid>,
     pub kind: TransferKind,
     pub name: String,
     pub source: String,
@@ -95,6 +144,22 @@ pub struct SavedTransferEntry {
     pub configured_slots: usize,
     #[serde(default)]
     pub file: Option<ResolvedMegaFile>,
+    #[serde(default)]
+    pub upload: Option<UploadSpec>,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub smart_proxy: bool,
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub report: Option<String>,
+    #[serde(default)]
+    pub remote: Option<String>,
+    #[serde(default)]
+    pub public_link: Option<String>,
 }
 
 impl TransferItem {
@@ -119,16 +184,25 @@ impl TransferItem {
             active_slots: 0,
             configured_slots,
             active_proxy: None,
-            stream_url: None,
             created_at: chrono::Local::now().format("%H:%M:%S").to_string(),
             logs: Vec::new(),
             control: TransferControl::default(),
             file: None,
+            upload: None,
+            held: false,
+            wait: None,
+            smart_proxy: false,
+            temp_dir: None,
+            labels: Vec::new(),
+            report: None,
+            remote: None,
+            public_link: None,
             last_sampled_bytes: 0,
         }
     }
 
-    /// Puts a download back in the queue from the start, with fresh pause/cancel flags.
+    /// Puts a transfer back in the queue with fresh pause/cancel flags. Finished blocks are
+    /// found again when it starts.
     pub fn requeue(&mut self) {
         self.control = TransferControl::default();
         self.completed_bytes = 0;
@@ -136,11 +210,13 @@ impl TransferItem {
         self.speed_bps = 0;
         self.active_slots = 0;
         self.active_proxy = None;
+        self.wait = None;
         self.status = TransferStatus::Queued;
     }
 
     pub fn to_saved(&self) -> SavedTransferEntry {
         SavedTransferEntry {
+            id: Some(self.id),
             kind: self.kind,
             name: self.name.clone(),
             source: self.source.clone(),
@@ -150,6 +226,14 @@ impl TransferItem {
             status: self.status.clone(),
             configured_slots: self.configured_slots,
             file: self.file.clone(),
+            upload: self.upload.clone(),
+            held: self.held,
+            smart_proxy: self.smart_proxy,
+            temp_dir: self.temp_dir.clone(),
+            labels: self.labels.clone(),
+            report: self.report.clone(),
+            remote: self.remote.clone(),
+            public_link: self.public_link.clone(),
         }
     }
 
@@ -162,32 +246,35 @@ impl TransferItem {
             entry.total_bytes,
             entry.configured_slots,
         );
+        item.id = entry.id.unwrap_or(item.id);
+        item.held = entry.held;
+        item.smart_proxy = entry.smart_proxy;
+        item.temp_dir = entry.temp_dir;
+        item.labels = entry.labels;
+        item.report = entry.report;
+        item.remote = entry.remote;
+        item.public_link = entry.public_link;
+        item.upload = entry.upload;
+        item.file = entry.file.map(|mut f| {
+            // Download URLs expire; a fresh one is requested when the download starts.
+            f.download_url = None;
+            f
+        });
+        if entry.status.is_active() {
+            // A transfer the user had paused waits for them again.
+            item.held |= entry.status == TransferStatus::Paused;
+            if item.kind == TransferKind::Upload && item.upload.is_none() {
+                item.status =
+                    TransferStatus::Failed("Queued by an older version. Add it again".into());
+            }
+            item.push_log("Restored from the previous session");
+            return item;
+        }
         item.completed_bytes = entry.completed_bytes;
         item.control
             .bytes_done
             .store(entry.completed_bytes, Ordering::Relaxed);
-        item.file = entry.file.map(|mut f| {
-            // MEGA download URLs expire; a fresh one is requested when the download starts.
-            if !f.is_megacrypter() {
-                f.download_url = None;
-            }
-            f
-        });
-        if item.kind == TransferKind::Download && entry.status.is_active() {
-            // Unfinished downloads go back in the queue and start over from the beginning.
-            item.requeue();
-            item.push_log("Restored from previous session, queued to start over");
-            return item;
-        }
-        // Interrupted running transfers restore as Paused/Queued so user can resume cleanly.
-        item.status = match entry.status {
-            TransferStatus::Running => TransferStatus::Paused,
-            other => other,
-        };
-        if item.status == TransferStatus::Paused {
-            item.control.paused.store(true, Ordering::Relaxed);
-        }
-        item.push_log("Restored from previous session");
+        item.status = entry.status;
         item
     }
 
@@ -221,13 +308,21 @@ impl TransferItem {
     pub fn sample_speed(&mut self, dt_secs: f64) {
         let current = self.control.bytes_done.load(Ordering::Relaxed);
         self.completed_bytes = current.min(self.total_bytes.max(current));
+        let received = current.saturating_sub(self.control.bytes_reused.load(Ordering::Relaxed));
         if self.status == TransferStatus::Running && dt_secs > 0.05 {
-            let delta = self.completed_bytes.saturating_sub(self.last_sampled_bytes);
-            self.speed_bps = (delta as f64 / dt_secs) as u64;
+            let delta = received.saturating_sub(self.last_sampled_bytes);
+            let now = delta as f64 / dt_secs;
+            // Smooth bursts so the number stays readable.
+            self.speed_bps = if self.speed_bps == 0 {
+                now as u64
+            } else {
+                (self.speed_bps as f64 * 0.6 + now * 0.4) as u64
+            };
         } else {
             self.speed_bps = 0;
         }
-        self.last_sampled_bytes = self.completed_bytes;
+        self.last_sampled_bytes = received;
+        self.active_slots = self.control.connections.load(Ordering::Relaxed);
     }
 }
 
@@ -258,9 +353,7 @@ impl TransferStore {
             item.sample_speed(dt_secs);
             if item.status == TransferStatus::Running {
                 match item.kind {
-                    TransferKind::Download | TransferKind::Stream => {
-                        dl = dl.saturating_add(item.speed_bps)
-                    }
+                    TransferKind::Download => dl = dl.saturating_add(item.speed_bps),
                     TransferKind::Upload => ul = ul.saturating_add(item.speed_bps),
                 }
             }
@@ -273,24 +366,15 @@ impl TransferStore {
         }
     }
 
-    pub fn counts(&self) -> (usize, usize, usize, usize, usize) {
-        let active = self.items.iter().filter(|i| i.status.is_active()).count();
-        let completed = self
-            .items
-            .iter()
-            .filter(|i| i.status == TransferStatus::Completed)
-            .count();
-        let uploads = self
-            .items
-            .iter()
-            .filter(|i| i.kind == TransferKind::Upload)
-            .count();
-        let streams = self
-            .items
-            .iter()
-            .filter(|i| i.kind == TransferKind::Stream)
-            .count();
-        (active, completed, self.items.len(), uploads, streams)
+    /// Active, completed, all and upload counts for the sidebar.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let n = |f: fn(&TransferItem) -> bool| self.items.iter().filter(|i| f(i)).count();
+        (
+            n(|i| i.status.is_active()),
+            n(|i| i.status == TransferStatus::Completed),
+            self.items.len(),
+            n(|i| i.kind == TransferKind::Upload),
+        )
     }
 
     /// Positions of the queued transfers of the same kind as `id`, in queue order, and
@@ -305,6 +389,17 @@ impl TransferStore {
             .collect();
         let at = queue.iter().position(|&p| self.items[p].id == id)?;
         Some((queue, at))
+    }
+
+    /// Whether an unfinished download already fetches `file` to `target`.
+    pub fn is_queued(&self, file: &ResolvedMegaFile, target: &Path) -> bool {
+        self.items.iter().any(|i| {
+            i.status.is_active()
+                && i.target_path == target
+                && i.file.as_ref().is_some_and(|f| {
+                    f.size == file.size && f.file_key.to_raw() == file.file_key.to_raw()
+                })
+        })
     }
 
     pub fn move_up(&mut self, id: Uuid) {
@@ -354,26 +449,47 @@ impl TransferStore {
         (first, last)
     }
 
-    pub fn save_to_disk(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let entries: Vec<SavedTransferEntry> = self
-            .items
-            .iter()
-            .filter(|i| i.kind != TransferKind::Stream)
-            .map(TransferItem::to_saved)
-            .collect();
-        let body = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
-        std::fs::write(path, body).map_err(|e| e.to_string())
+    pub fn get(&self, id: Uuid) -> Option<&TransferItem> {
+        self.items.iter().find(|i| i.id == id)
     }
 
-    pub fn load_from_disk(&mut self, path: &Path) {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(entries) = serde_json::from_str::<Vec<SavedTransferEntry>>(&raw) {
-                self.items = entries.into_iter().map(TransferItem::from_saved).collect();
-            }
+    pub fn get_mut(&mut self, id: Uuid) -> Option<&mut TransferItem> {
+        self.items.iter_mut().find(|i| i.id == id)
+    }
+
+    /// Moves a queued transfer to just before another one of the same kind.
+    pub fn move_before(&mut self, id: Uuid, before: Uuid) {
+        let (Some((queue, at)), Some((_, to))) = (self.queue_of(id), self.queue_of(before)) else {
+            return;
+        };
+        if at == to || self.items[queue[at]].kind != self.items[queue[to]].kind {
+            return;
         }
+        let item = self.items.remove(queue[at]);
+        let target = queue[to] - usize::from(at < to);
+        self.items.insert(target, item);
+    }
+
+    pub fn to_saved(&self) -> Vec<SavedTransferEntry> {
+        self.items.iter().map(TransferItem::to_saved).collect()
+    }
+
+    /// Bytes still to be uploaded to an account, which its free space must leave room for.
+    pub fn reserved_for(&self, email: &str) -> u64 {
+        self.items
+            .iter()
+            .filter(|i| i.status.is_active())
+            .filter(|i| i.upload.as_ref().is_some_and(|u| u.account == email))
+            .map(|i| i.total_bytes.saturating_sub(i.completed_bytes))
+            .sum()
+    }
+}
+
+pub fn count(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
     }
 }
 
@@ -439,6 +555,23 @@ mod tests {
     }
 
     #[test]
+    fn restored_blocks_are_progress_but_not_speed() {
+        let mut item = TransferItem::new(
+            TransferKind::Download,
+            "a".into(),
+            String::new(),
+            PathBuf::from("/tmp/a"),
+            1000,
+            1,
+        );
+        item.status = TransferStatus::Running;
+        item.control.add_reused(700);
+        item.control.bytes_done.fetch_add(100, Ordering::Relaxed);
+        item.sample_speed(1.0);
+        assert_eq!((item.completed_bytes, item.speed_bps), (800, 100));
+    }
+
+    #[test]
     fn moves_reorder_only_the_queue() {
         use TransferStatus::*;
         let mut s = store_with(&[
@@ -462,6 +595,11 @@ mod tests {
         s.move_down(id(&s, "c"));
         s.move_to_bottom(id(&s, "c"));
         assert_eq!(names(&s), ["done", "a", "run", "b", "c"]);
+        s.move_before(id(&s, "c"), id(&s, "a"));
+        assert_eq!(names(&s), ["done", "c", "a", "run", "b"]);
+        s.move_before(id(&s, "c"), id(&s, "b"));
+        assert_eq!(names(&s), ["done", "a", "run", "c", "b"]);
+        s.move_to_bottom(id(&s, "c"));
         assert_eq!(
             s.queue_ends(TransferKind::Download),
             (Some(id(&s, "a")), Some(id(&s, "c")))
@@ -482,8 +620,10 @@ mod tests {
         item.status = TransferStatus::Running;
         let restored = TransferItem::from_saved(item.to_saved());
         assert_eq!(restored.status, TransferStatus::Queued);
-        assert_eq!(restored.completed_bytes, 0);
-        assert!(!restored.control.paused.load(Ordering::Relaxed));
+        assert_eq!((restored.id, restored.held), (item.id, false));
+
+        item.status = TransferStatus::Paused;
+        assert!(TransferItem::from_saved(item.to_saved()).held);
 
         item.status = TransferStatus::Completed;
         let done = TransferItem::from_saved(item.to_saved());

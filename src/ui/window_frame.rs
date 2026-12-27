@@ -105,6 +105,21 @@ pub fn outer_corners(
     }
 }
 
+fn hide_id(name: &str) -> Id {
+    Id::new(("window_hide", name))
+}
+
+/// Makes the minimize button hide the window instead of minimizing it.
+pub fn set_minimize_hides(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(hide_id("on_minimize"), on));
+}
+
+/// Whether the minimize button asked to hide the window since the last call.
+pub fn take_hide_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(hide_id("request")))
+        .unwrap_or(false)
+}
+
 pub fn show_title_bar(parent: &mut egui::Ui, title: &str, tokens: &ThemeTokens) {
     let ctx = &parent.ctx().clone();
     let maximized = is_maximized(ctx);
@@ -188,7 +203,13 @@ pub fn show_title_bar(parent: &mut egui::Ui, title: &str, tokens: &ThemeTokens) 
             )
             .clicked()
             {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                let hides = ctx.data(|d| d.get_temp::<bool>(hide_id("on_minimize")));
+                if hides == Some(true) {
+                    ctx.data_mut(|d| d.insert_temp(hide_id("request"), true));
+                    ctx.request_repaint();
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
             }
         });
 }

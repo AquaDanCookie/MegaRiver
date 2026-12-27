@@ -9,6 +9,8 @@ pub struct ThemeTokens {
     pub sidebar_bg: Color32,
     pub surface: Color32,
     pub surface_hover: Color32,
+    /// Hover fill on the sidebar, whose background is darker than a card in the light theme.
+    pub sidebar_hover: Color32,
     pub surface_selected: Color32,
     pub border: Color32,
     pub text_primary: Color32,
@@ -72,7 +74,8 @@ impl ThemeTokens {
                 bg,
                 sidebar_bg,
                 surface,
-                surface_hover: Color32::from_rgb(42, 45, 52),
+                surface_hover: Color32::from_rgb(48, 51, 60),
+                sidebar_hover: Color32::from_rgb(42, 45, 52),
                 surface_selected,
                 border: Color32::from_rgb(50, 53, 61),
                 text_primary: Color32::from_rgb(241, 240, 238),
@@ -94,7 +97,8 @@ impl ThemeTokens {
                 bg,
                 sidebar_bg,
                 surface,
-                surface_hover: Color32::from_rgb(248, 247, 245),
+                surface_hover: Color32::from_rgb(237, 233, 227),
+                sidebar_hover: Color32::from_rgb(222, 218, 211),
                 surface_selected,
                 border: Color32::from_rgb(220, 216, 210),
                 text_primary: Color32::from_rgb(28, 27, 25),
@@ -114,8 +118,29 @@ impl ThemeTokens {
         }
     }
 
+    /// Red text for the red-tinted fill of a hovered or pressed danger button.
+    pub fn danger_on_tint(&self) -> Color32 {
+        let tints = [0.12, 0.2].map(|a| blend(self.surface, self.danger, a));
+        let is_dark = relative_luminance(self.surface) < 0.5;
+        readable_on(self.danger, &tints, is_dark)
+    }
+
+    /// Fill of a selected row or chip while the pointer is on it.
+    pub fn selected_hover(&self) -> Color32 {
+        shifted(self.surface_selected, self.text_secondary, 0.12)
+    }
+
     pub fn apply_to_egui(&self, ctx: &egui::Context, ui_cfg: &UiCustomization) {
         let mut style = Style::default();
+        // Always visible when there is more to see, instead of only on hover.
+        style.spacing.scroll = egui::style::ScrollStyle {
+            foreground_color: true,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.0,
+            dormant_handle_opacity: 0.5,
+            active_handle_opacity: 0.6,
+            ..egui::style::ScrollStyle::thin()
+        };
         let mut visuals = if ui_cfg.theme_mode == ThemeMode::Dark {
             Visuals::dark()
         } else {
@@ -271,6 +296,20 @@ pub fn readable_on(color: Color32, backgrounds: &[Color32], is_dark: bool) -> Co
     target
 }
 
+/// `fill` shifted by `amount` for a hovered or pressed button, keeping its text readable.
+pub fn shifted(fill: Color32, text: Color32, amount: f32) -> Color32 {
+    let toward = blend(fill, text, amount);
+    if contrast_ratio(toward, text) >= 4.5 {
+        return toward;
+    }
+    let away = if relative_luminance(text) > relative_luminance(fill) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    blend(fill, away, amount)
+}
+
 pub fn blend(base: Color32, tint: Color32, alpha: f32) -> Color32 {
     let inv = 1.0 - alpha;
     Color32::from_rgb(
@@ -334,6 +373,28 @@ mod tests {
                     contrast_ratio(t.accent_fg, t.accent) >= 4.5,
                     "Accent button text contrast failed for {mode:?}/{preset:?}"
                 );
+                for fill in [t.accent, t.danger] {
+                    let text = best_text_on(fill);
+                    for amount in [0.16, 0.26] {
+                        let hovered = shifted(fill, text, amount);
+                        assert!(
+                            contrast_ratio(text, hovered) >= 4.5 && hovered != fill,
+                            "Hovered button failed for {mode:?}/{preset:?}"
+                        );
+                    }
+                }
+                let tint = blend(t.surface, t.danger, 0.2);
+                assert!(
+                    contrast_ratio(t.danger_on_tint(), tint) >= 4.5,
+                    "{mode:?} danger hover"
+                );
+                for bg in [t.surface_hover, t.sidebar_hover, t.selected_hover()] {
+                    assert!(
+                        contrast_ratio(t.text_primary, bg) >= 4.5
+                            && contrast_ratio(t.text_secondary, bg) >= 4.5,
+                        "Text on a hovered row failed for {mode:?}/{preset:?}"
+                    );
+                }
                 for bg in [
                     t.bg,
                     t.sidebar_bg,

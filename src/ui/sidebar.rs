@@ -11,15 +11,30 @@ pub enum NavView {
     Completed,
     AllTransfers,
     Uploads,
-    Streams,
+    History,
+    Streaming,
+    Accounts,
     SmartProxy,
     Tools,
     Settings,
 }
 
+/// Counts that live outside the transfer list.
+#[derive(Default, Clone)]
+pub struct SidebarBadges {
+    pub proxies: usize,
+    pub accounts: usize,
+    pub streams: usize,
+    /// Version of a newer release, once one was found.
+    pub update: Option<String>,
+    /// Parts of the app using the general proxy.
+    pub proxied: Vec<&'static str>,
+}
+
 pub struct SidebarOutput {
     pub open_add_download: bool,
     pub theme_toggled: bool,
+    pub open_updates: bool,
 }
 
 pub fn show_sidebar(
@@ -27,17 +42,18 @@ pub fn show_sidebar(
     current_view: &mut NavView,
     cfg: &mut AppConfig,
     store: &TransferStore,
-    proxy_available: usize,
+    badges: SidebarBadges,
     tokens: &ThemeTokens,
 ) -> SidebarOutput {
     let ctx = parent.ctx().clone();
     let mut out = SidebarOutput {
         open_add_download: false,
         theme_toggled: false,
+        open_updates: false,
     };
 
     let width = 228.0;
-    let (active_cnt, completed_cnt, all_cnt, uploads_cnt, streams_cnt) = store.counts();
+    let (active_cnt, completed_cnt, all_cnt, uploads_cnt) = store.counts();
 
     egui::SidePanel::left("megariver_sidebar")
         .resizable(false)
@@ -67,19 +83,31 @@ pub fn show_sidebar(
                                 .size(12.0)
                                 .color(tokens.text_primary),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format_speed(store.total_upload_bps))
-                                        .size(12.0)
-                                        .color(tokens.text_secondary),
-                                );
-                                icon_widget(ui, 12.0, IconKind::Upload, tokens.text_secondary);
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format_speed(store.total_upload_bps))
+                                    .size(12.0)
+                                    .color(tokens.text_secondary),
+                            );
+                            icon_widget(ui, 12.0, IconKind::Upload, tokens.text_secondary);
+                        });
                     });
-                    if cfg.ui.show_speed_graph {
+                    if !badges.proxied.is_empty() {
+                        ui.label(
+                            RichText::new("General proxy on")
+                                .size(12.0)
+                                .color(tokens.warning),
+                        )
+                        .on_hover_text(format!("Used for: {}", badges.proxied.join(", ")));
+                    }
+                    if let Some(version) = &badges.update {
+                        let text = format!("MegaRiver {version} is available");
+                        if ui.link(RichText::new(text).size(12.0)).clicked() {
+                            out.open_updates = true;
+                        }
+                    }
+                    // A short window needs the room for the page list.
+                    if cfg.ui.show_speed_graph && ctx.screen_rect().height() >= 620.0 {
                         ui.add_space(6.0);
                         show_speed_sparkline(ui, &store.speed_history_bps, tokens);
                     }
@@ -151,8 +179,11 @@ pub fn show_sidebar(
                     // Primary action button (one deliberate accent focal point)
                     let add_btn_size = Vec2::new(ui.available_width(), 36.0);
                     let (btn_rect, btn_resp) = ui.allocate_exact_size(add_btn_size, Sense::click());
+                    btn_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add MEGA Link")
+                    });
                     let fill = if btn_resp.hovered() {
-                        crate::ui::theme::blend(tokens.accent, tokens.accent_fg, 0.1)
+                        crate::ui::theme::shifted(tokens.accent, tokens.accent_fg, 0.16)
                     } else {
                         tokens.accent
                     };
@@ -189,6 +220,7 @@ pub fn show_sidebar(
                     }
 
                     ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
 
                     // Task navigation items
                     nav_item(
@@ -239,36 +271,42 @@ pub fn show_sidebar(
                         },
                         tokens,
                     );
-                    nav_item(
-                        ui,
-                        current_view,
-                        NavView::Streams,
-                        IconKind::Stream,
-                        "Streams",
-                        if streams_cnt > 0 {
-                            Some(streams_cnt)
-                        } else {
-                            None
-                        },
-                        tokens,
-                    );
+                    let mut item = |ui: &mut egui::Ui, view, icon, label, n: usize| {
+                        let badge = (n > 0).then_some(n);
+                        nav_item(ui, current_view, view, icon, label, badge, tokens);
+                    };
+                    item(ui, NavView::History, IconKind::History, "History", 0);
 
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
 
-                    nav_item(
+                    let b = &badges;
+                    item(
                         ui,
-                        current_view,
+                        NavView::Accounts,
+                        IconKind::Accounts,
+                        "Accounts",
+                        b.accounts,
+                    );
+                    item(
+                        ui,
+                        NavView::Streaming,
+                        IconKind::Stream,
+                        "Streaming",
+                        b.streams,
+                    );
+                    let proxies = if cfg.smart_proxy.enabled {
+                        b.proxies
+                    } else {
+                        0
+                    };
+                    item(
+                        ui,
                         NavView::SmartProxy,
                         IconKind::SmartProxy,
                         "SmartProxy",
-                        if cfg.smart_proxy.enabled {
-                            Some(proxy_available)
-                        } else {
-                            None
-                        },
-                        tokens,
+                        proxies,
                     );
                     nav_item(
                         ui,
@@ -307,11 +345,19 @@ fn nav_item(
     let selected = *current == target;
     let size = Vec2::new(ui.available_width(), 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
 
-    let bg = if selected {
+    let bg = if selected && resp.hovered() {
+        crate::ui::theme::blend(tokens.accent_tint, tokens.text_primary, 0.08)
+    } else if selected {
         tokens.accent_tint
     } else if resp.hovered() {
-        tokens.surface_hover
+        tokens.sidebar_hover
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -370,7 +416,6 @@ fn nav_item(
     if resp.clicked() {
         *current = target;
     }
-    ui.add_space(2.0);
 }
 
 fn icon_button(
@@ -380,11 +425,20 @@ fn icon_button(
     tokens: &ThemeTokens,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(tokens.control_radius as u8),
+            Stroke::new(1.5_f32, tokens.accent_text),
+            egui::StrokeKind::Inside,
+        );
+    }
     if resp.hovered() {
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(tokens.control_radius as u8),
-            tokens.surface_hover,
+            tokens.sidebar_hover,
         );
     }
     paint_icon(

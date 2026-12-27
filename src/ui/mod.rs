@@ -1,14 +1,20 @@
+pub mod accounts;
 pub mod dialogs;
 pub mod folder_picker;
+pub mod history;
 pub mod icons;
+pub mod outside;
 pub mod settings;
 pub mod sidebar;
 pub mod smartproxy;
 pub mod speed_graph;
+pub mod streaming;
 pub mod task_detail;
 pub mod task_list;
 pub mod theme;
 pub mod tools;
+pub mod tree;
+pub mod upload;
 pub mod widgets;
 pub mod window_frame;
 

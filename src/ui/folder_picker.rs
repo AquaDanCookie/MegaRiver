@@ -5,17 +5,12 @@
 
 use crate::mega::ResolvedMegaFile;
 use crate::transfer::format_bytes;
-use crate::ui::icons::{paint_icon, IconKind};
-use crate::ui::theme::{blend, ThemeTokens};
-use egui::text::{LayoutJob, TextWrapping};
-use egui::{CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use crate::ui::theme::ThemeTokens;
+use crate::ui::tree::{tree_row, Check, TreeRow, ROW_H};
+use egui::{CornerRadius, RichText, Stroke};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
-
-const ROW_H: f32 = 28.0;
-const INDENT: f32 = 20.0;
-const BOX: f32 = 16.0;
 
 struct FolderNode {
     name: String,
@@ -50,10 +45,11 @@ pub struct FolderPicker {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Check {
-    None,
-    Some,
-    All,
+enum RowClick {
+    Check,
+    Row,
+    /// Tick this branch and clear everything else.
+    Only,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +66,8 @@ struct Row {
 
 pub enum PickerOutcome {
     Download(Vec<ResolvedMegaFile>, PathBuf),
+    /// Fetch the folder link again instead of using the saved listing.
+    Reload(String),
     Cancel,
 }
 
@@ -270,6 +268,7 @@ fn plural(n: usize, one: &str) -> String {
 pub fn show_window(
     ctx: &egui::Context,
     picker: &mut FolderPicker,
+    smart_proxy: &mut bool,
     tokens: &ThemeTokens,
 ) -> Option<PickerOutcome> {
     let mut outcome = None;
@@ -294,7 +293,7 @@ pub fn show_window(
         .max_height(screen.height() - 60.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            outcome = show_contents(ui, picker, tokens);
+            outcome = show_contents(ui, picker, smart_proxy, tokens);
         });
     if !open {
         outcome = Some(PickerOutcome::Cancel);
@@ -305,6 +304,7 @@ pub fn show_window(
 fn show_contents(
     ui: &mut egui::Ui,
     picker: &mut FolderPicker,
+    smart_proxy: &mut bool,
     tokens: &ThemeTokens,
 ) -> Option<PickerOutcome> {
     let mut outcome = None;
@@ -318,10 +318,7 @@ fn show_contents(
         // Right to left: the button first, then the path field takes exactly what's left.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Browse").clicked() {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_directory(&picker.dest_dir)
-                    .pick_folder()
-                {
+                if let Some(folder) = crate::ui::outside::pick_folder(Some(&picker.dest_dir)) {
                     picker.dest_dir = folder;
                 }
             }
@@ -347,6 +344,15 @@ fn show_contents(
         if ui.button("Collapse All").clicked() {
             picker.expand_all(false);
         }
+        let link = picker.files.first().map(|f| f.source_link.clone());
+        if let Some(link) = link.filter(|l| !l.is_empty()) {
+            let reload = ui
+                .button("Reload")
+                .on_hover_text("Listings are kept for a day. Read this folder from MEGA again.");
+            if reload.clicked() {
+                outcome = Some(PickerOutcome::Reload(link));
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Select None").clicked() {
                 picker.select_all(false);
@@ -369,10 +375,16 @@ fn show_contents(
         .show_separator_line(false)
         .resizable(false)
         .show_inside(ui, |ui| {
+            crate::ui::widgets::checkbox(
+                ui,
+                tokens,
+                smart_proxy,
+                "Use SmartProxy when MEGA's quota runs out",
+            );
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} of {} selected \u{00B7} {}",
+                        "{} of {} selected, {}",
                         group_thousands(count),
                         plural(picker.file_count(), "file"),
                         format_bytes(size)
@@ -386,9 +398,7 @@ fn show_contents(
                     } else {
                         format!("Download {} Files", group_thousands(count))
                     };
-                    let dl_btn = egui::Button::new(RichText::new(label).color(tokens.accent_fg))
-                        .fill(tokens.accent)
-                        .corner_radius(CornerRadius::same(tokens.control_radius as u8));
+                    let dl_btn = crate::ui::widgets::primary_button(tokens, label);
                     if ui.add_enabled(count > 0, dl_btn).clicked() {
                         let dir = picker.dest_dir.clone();
                         outcome = Some(PickerOutcome::Download(picker.take_selected(), dir));
@@ -404,7 +414,7 @@ fn show_contents(
     }
 
     let rows = picker.visible_rows();
-    let mut clicks: Vec<(RowKind, bool)> = Vec::new();
+    let mut clicks: Vec<(RowKind, RowClick)> = Vec::new();
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -419,7 +429,7 @@ fn show_contents(
                 .auto_shrink([false, false])
                 .show_rows(ui, ROW_H, rows.len(), |ui, range| {
                     for row in &rows[range] {
-                        if let Some(click) = tree_row(ui, picker, row, tokens) {
+                        if let Some(click) = show_row(ui, picker, *row, tokens) {
                             clicks.push((row.kind, click));
                         }
                     }
@@ -430,53 +440,41 @@ fn show_contents(
         // The footer was drawn before these clicks; redraw so its count is current.
         ui.ctx().request_repaint();
     }
-    for (kind, on_checkbox) in clicks {
-        match kind {
-            RowKind::Folder(id) if on_checkbox => picker.toggle_folder(id),
-            RowKind::Folder(id) => picker.folders[id].expanded ^= true,
-            RowKind::File(i) => picker.selected[i] ^= true,
+    for (kind, click) in clicks {
+        match (kind, click) {
+            (_, RowClick::Only) => {
+                picker.select_all(false);
+                match kind {
+                    RowKind::Folder(id) => picker.toggle_folder(id),
+                    RowKind::File(i) => picker.selected[i] = true,
+                }
+            }
+            (RowKind::Folder(id), RowClick::Check) => picker.toggle_folder(id),
+            (RowKind::Folder(id), RowClick::Row) => picker.folders[id].expanded ^= true,
+            (RowKind::File(i), _) => picker.selected[i] ^= true,
         }
     }
     outcome
 }
 
-/// Draws one tree row. Returns `Some(true)` when its checkbox was clicked and
-/// `Some(false)` when the rest of the row was (opens a folder, ticks a file).
-fn tree_row(
+/// Draws one row and returns what the user did with it.
+fn show_row(
     ui: &mut egui::Ui,
     picker: &FolderPicker,
-    row: &Row,
+    row: Row,
     tokens: &ThemeTokens,
-) -> Option<bool> {
+) -> Option<RowClick> {
     let id = ui.id().with(match row.kind {
         RowKind::Folder(i) => ("folder", i),
         RowKind::File(i) => ("file", i),
     });
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
-    // Interacted before the checkbox so the checkbox sits on top and gets its own clicks.
-    let mut row_resp = ui.interact(rect, id, Sense::click());
-
-    let mut x = rect.left() + 6.0 + row.depth as f32 * INDENT;
-    let chevron = Rect::from_min_size(Pos2::new(x, rect.center().y - 7.0), Vec2::splat(14.0));
-    x += 18.0;
-    let box_rect = Rect::from_min_size(Pos2::new(x, rect.center().y - BOX / 2.0), Vec2::splat(BOX));
-    let box_resp = ui.interact(box_rect.expand(4.0), id.with("check"), Sense::click());
-    x += BOX + 8.0;
-    #[cfg(test)]
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(("picker_box", row.kind)), box_rect);
-        d.insert_temp(egui::Id::new(("picker_row", row.kind)), rect);
-    });
-    let icon_rect = Rect::from_min_size(Pos2::new(x, rect.center().y - 8.0), Vec2::splat(16.0));
-    x += 16.0 + 8.0;
-
     let (name, detail, check, expanded) = match row.kind {
         RowKind::Folder(i) => {
             let f = &picker.folders[i];
             (
                 f.name.as_str(),
                 format!(
-                    "{} \u{00B7} {}",
+                    "{}, {}",
                     plural(f.all_files.len(), "file"),
                     format_bytes(f.size)
                 ),
@@ -495,152 +493,45 @@ fn tree_row(
             None,
         ),
     };
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if row_resp.hovered() || box_resp.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(4), tokens.surface_hover);
-        }
-
-        if let Some(open) = expanded {
-            let c = chevron.center();
-            let s = 3.5;
-            let pts = if open {
-                vec![
-                    Pos2::new(c.x - s, c.y - s * 0.5),
-                    Pos2::new(c.x, c.y + s * 0.5),
-                    Pos2::new(c.x + s, c.y - s * 0.5),
-                ]
-            } else {
-                vec![
-                    Pos2::new(c.x - s * 0.5, c.y - s),
-                    Pos2::new(c.x + s * 0.5, c.y),
-                    Pos2::new(c.x - s * 0.5, c.y + s),
-                ]
-            };
-            painter.add(egui::Shape::line(
-                pts,
-                Stroke::new(1.6_f32, tokens.text_secondary),
-            ));
-        }
-
-        paint_check(painter, box_rect, check, box_resp.hovered(), tokens);
-
-        if expanded.is_some() {
-            paint_folder(painter, icon_rect, tokens.accent_text);
-        } else {
-            paint_icon(painter, icon_rect, IconKind::File, tokens.text_secondary);
-        }
-
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let detail_galley = painter.layout_no_wrap(detail, font.clone(), tokens.text_secondary);
-        let detail_x = rect.right() - 10.0 - detail_galley.size().x;
-        painter.galley(
-            Pos2::new(detail_x, rect.center().y - detail_galley.size().y / 2.0),
-            detail_galley,
-            tokens.text_secondary,
-        );
-
-        let name_color = if check == Check::None {
-            tokens.text_secondary
-        } else {
-            tokens.text_primary
-        };
-        let mut job = LayoutJob::simple_singleline(name.to_owned(), font, name_color);
-        job.wrap = TextWrapping::truncate_at_width((detail_x - 16.0 - x).max(20.0));
-        let name_galley = ui.fonts(|f| f.layout_job(job));
-        let elided = name_galley.elided;
-        painter.galley(
-            Pos2::new(x, rect.center().y - name_galley.size().y / 2.0),
-            name_galley,
-            name_color,
-        );
-        if elided {
-            row_resp = row_resp.on_hover_text(name);
-        }
-    }
-
-    if box_resp.clicked() {
-        Some(true)
-    } else if row_resp.clicked() {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Solid folder: a tab on the top left and the body below it.
-fn paint_folder(painter: &egui::Painter, r: Rect, color: egui::Color32) {
-    let (l, rt) = (r.left(), r.right());
-    let (t, b) = (r.top() + 1.5, r.bottom() - 1.5);
-    let h = b - t;
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(l, t),
-            Pos2::new(l + r.width() * 0.45, t + h * 0.4),
-        ),
-        CornerRadius::same(2),
-        color,
+    let r = tree_row(
+        ui,
+        id,
+        &TreeRow {
+            depth: row.depth,
+            name,
+            detail,
+            check: Some(check),
+            expanded,
+            selected: false,
+            labels: &[],
+        },
+        tokens,
     );
-    painter.rect_filled(
-        Rect::from_min_max(Pos2::new(l, t + h * 0.2), Pos2::new(rt, b)),
-        CornerRadius::same(2),
-        color,
-    );
-}
-
-fn paint_check(
-    painter: &egui::Painter,
-    r: Rect,
-    check: Check,
-    hovered: bool,
-    tokens: &ThemeTokens,
-) {
-    let radius = CornerRadius::same((tokens.control_radius * 0.4).clamp(3.0, 5.0) as u8);
-    if check == Check::None {
-        painter.rect_filled(r, radius, tokens.surface);
-        let border = if hovered {
-            tokens.accent_text
-        } else {
-            tokens.border
-        };
-        painter.rect_stroke(
-            r,
-            radius,
-            Stroke::new(1.5_f32, border),
-            egui::StrokeKind::Inside,
-        );
-        return;
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(("picker_box", row.kind)), r.box_rect);
+        d.insert_temp(egui::Id::new(("picker_row", row.kind)), r.response.rect);
+    });
+    let mut click = None;
+    if r.checkbox_clicked {
+        click = Some(RowClick::Check);
+    } else if r.response.clicked() {
+        click = Some(RowClick::Row);
     }
-    let fill = if hovered {
-        blend(tokens.accent, tokens.accent_fg, 0.12)
-    } else {
-        tokens.accent
-    };
-    painter.rect_filled(r, radius, fill);
-    let mark = Stroke::new(2.0_f32, tokens.accent_fg);
-    if check == Check::All {
-        let a = Pos2::new(r.left() + r.width() * 0.25, r.top() + r.height() * 0.53);
-        let b = Pos2::new(r.left() + r.width() * 0.43, r.top() + r.height() * 0.71);
-        let c = Pos2::new(r.left() + r.width() * 0.76, r.top() + r.height() * 0.31);
-        painter.line_segment([a, b], mark);
-        painter.line_segment([b, c], mark);
-    } else {
-        let y = r.center().y;
-        painter.line_segment(
-            [
-                Pos2::new(r.left() + r.width() * 0.27, y),
-                Pos2::new(r.right() - r.width() * 0.27, y),
-            ],
-            mark,
-        );
-    }
+    r.response.context_menu(|ui| {
+        if ui.button("Select only this").clicked() {
+            click = Some(RowClick::Only);
+            ui.close_menu();
+        }
+    });
+    click
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mega::crypto::parse_file_key;
+    use egui::{Pos2, Rect, Vec2};
 
     fn file(path: &[&str], name: &str, size: u64) -> ResolvedMegaFile {
         ResolvedMegaFile {
@@ -652,6 +543,7 @@ mod tests {
             download_url: None,
             source_link: String::new(),
             folder_path: path.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -770,7 +662,7 @@ mod tests {
         raw.events = events;
         let _ = ctx.run(raw, |ctx| {
             tokens.apply_to_egui(ctx, &cfg.ui);
-            assert!(show_window(ctx, p, &tokens).is_none());
+            assert!(show_window(ctx, p, &mut false, &tokens).is_none());
         });
     }
 

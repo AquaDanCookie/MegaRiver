@@ -1,5 +1,6 @@
-use crate::ui::theme::{blend, ThemeTokens};
-use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+pub use crate::transfer::count;
+use crate::ui::theme::{blend, shifted, ThemeTokens};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 
 const BOX: f32 = 18.0;
 const GAP: f32 = 10.0;
@@ -46,7 +47,15 @@ pub fn checkbox(
     let radius = CornerRadius::same((tokens.control_radius * 0.5).clamp(3.0, 6.0) as u8);
     let hovered = resp.hovered();
 
-    let fill = blend(tokens.surface, tokens.accent, t);
+    let mut fill = blend(tokens.surface, tokens.accent, t);
+    if hovered {
+        let mark = if t > 0.5 {
+            tokens.accent_fg
+        } else {
+            tokens.text_primary
+        };
+        fill = shifted(fill, mark, 0.14);
+    }
     let border = if t > 0.5 {
         tokens.accent
     } else if hovered {
@@ -208,11 +217,320 @@ pub fn slider<N: egui::emath::Numeric>(
             .fixed_decimals(decimals)
             .suffix(suffix),
     );
-    changed |= number.changed();
+    changed |= named(number, &format!("{label}, exact value")).changed();
 
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value.to_f64(), label));
     if changed {
         resp.mark_changed();
     }
     resp
+}
+
+pub fn page_title(ui: &mut egui::Ui, tokens: &ThemeTokens, title: &str, subtitle: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(20.0)
+            .strong()
+            .color(tokens.text_primary),
+    );
+    if !subtitle.is_empty() {
+        muted(ui, tokens, subtitle);
+    }
+}
+
+pub fn section_title(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(14.5)
+            .strong()
+            .color(tokens.text_primary),
+    );
+}
+
+pub fn muted(ui: &mut egui::Ui, tokens: &ThemeTokens, text: impl Into<String>) -> egui::Response {
+    ui.label(
+        egui::RichText::new(text)
+            .size(12.5)
+            .color(tokens.text_secondary),
+    )
+}
+
+pub fn problem(ui: &mut egui::Ui, tokens: &ThemeTokens, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text).size(12.5).color(tokens.danger));
+}
+
+pub fn card<R>(ui: &mut egui::Ui, tokens: &ThemeTokens, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE
+        .fill(tokens.surface)
+        .stroke(Stroke::new(1.0_f32, tokens.border))
+        .corner_radius(CornerRadius::same(tokens.card_radius as u8))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Button with its own colors. Unlike `egui::Button::fill`, which freezes the fill, these
+/// also change when hovered and pressed.
+pub struct ColorButton {
+    label: String,
+    /// Text and fill at rest, hovered and pressed.
+    texts: [Color32; 3],
+    fills: [Color32; 3],
+    outline: Option<Color32>,
+}
+
+impl ColorButton {
+    fn filled(label: String, fill: Color32, text: Color32) -> Self {
+        Self {
+            label,
+            texts: [text; 3],
+            fills: [fill, shifted(fill, text, 0.16), shifted(fill, text, 0.26)],
+            outline: None,
+        }
+    }
+}
+
+impl egui::Widget for ColorButton {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let before = std::sync::Arc::clone(ui.style());
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, (fill, text)) in [&mut w.inactive, &mut w.hovered, &mut w.active]
+            .into_iter()
+            .zip(self.fills.into_iter().zip(self.texts))
+        {
+            state.weak_bg_fill = fill;
+            state.fg_stroke.color = text;
+            if let Some(color) = self.outline {
+                state.bg_stroke.color = color;
+            }
+        }
+        let resp = ui.button(self.label);
+        ui.set_style(before);
+        resp
+    }
+}
+
+/// Button for the main action of a page or dialog.
+pub fn primary_button(tokens: &ThemeTokens, label: impl Into<String>) -> ColorButton {
+    ColorButton::filled(label.into(), tokens.accent, tokens.accent_fg)
+}
+
+/// Outlined red button for actions that delete or stop something.
+pub fn danger_button(tokens: &ThemeTokens, label: impl Into<String>) -> ColorButton {
+    let tint = |amount| blend(tokens.surface, tokens.danger, amount);
+    let text = tokens.danger_on_tint();
+    ColorButton {
+        label: label.into(),
+        texts: [tokens.danger, text, text],
+        fills: [tint(0.0), tint(0.12), tint(0.2)],
+        outline: Some(tokens.danger),
+    }
+}
+
+/// Filled red button that confirms a destructive action.
+pub fn filled_danger(tokens: &ThemeTokens, label: impl Into<String>) -> ColorButton {
+    let text = crate::ui::theme::best_text_on(tokens.danger);
+    ColorButton::filled(label.into(), tokens.danger, text)
+}
+
+/// Heading that folds its contents in and out.
+pub fn fold(ui: &mut egui::Ui, label: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
+    egui::CollapsingHeader::new(label)
+        .default_open(open)
+        .show_background(true)
+        .show(ui, add);
+}
+
+/// Label in a fixed column, so the controls of a form line up below each other.
+pub fn form_row<R>(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    const LABEL_W: f32 = 190.0;
+    let inner = ui.horizontal(|ui| {
+        let height = ui.spacing().interact_size.y;
+        ui.allocate_ui_with_layout(
+            Vec2::new(LABEL_W, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(LABEL_W);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label)
+                            .size(13.0)
+                            .color(tokens.text_secondary),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+        add(ui)
+    });
+    inner.inner
+}
+
+/// Text field with a Browse button that fills the rest of the row. Returns true when the
+/// path changed.
+pub fn path_row(ui: &mut egui::Ui, text: &mut String, hint: &str, folder: bool) -> bool {
+    use crate::ui::FieldExt;
+    let mut changed = false;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.button("Browse").clicked() {
+            let start = std::path::Path::new(text.trim());
+            let picked = if folder {
+                crate::ui::outside::pick_folder(Some(start))
+            } else {
+                crate::ui::outside::pick_file(None, Some(start))
+            };
+            if let Some(p) = picked {
+                *text = p.display().to_string();
+                changed = true;
+            }
+        }
+        let field = egui::TextEdit::singleline(text)
+            .field()
+            .desired_width(ui.available_width())
+            .hint_text(hint);
+        changed |= ui.add(field).changed();
+    });
+    changed
+}
+
+/// Password field with a Show toggle.
+pub fn secret_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    shown: &mut bool,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    use crate::ui::FieldExt;
+    let resp = ui.add(
+        egui::TextEdit::singleline(text)
+            .field()
+            .password(!*shown)
+            .desired_width(width)
+            .hint_text(hint),
+    );
+    if ui.button(if *shown { "Hide" } else { "Show" }).clicked() {
+        *shown = !*shown;
+    }
+    resp
+}
+
+/// Row of tabs with one selected. Returns true when the selection changed.
+pub fn tabs<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        for (value, label) in options {
+            let selected = *current == *value;
+            let clicked = if selected {
+                ui.add(primary_button(tokens, *label)).clicked()
+            } else {
+                ui.button(*label).clicked()
+            };
+            if clicked && !selected {
+                *current = *value;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Small filled tag, used for real properties such as a video's resolution.
+pub fn tag(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, tokens.text_primary);
+    let size = galley.size() + Vec2::new(10.0, 4.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same((tokens.control_radius * 0.4) as u8),
+        blend(tokens.surface, tokens.text_primary, 0.12),
+    );
+    ui.painter()
+        .galley(rect.min + Vec2::new(5.0, 2.0), galley, tokens.text_primary);
+}
+
+/// Text cut to one line in a cell of fixed width, so columns never run into each other.
+pub fn cell(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    text: impl Into<egui::WidgetText>,
+    align: egui::Align,
+) -> egui::Response {
+    let layout = match align {
+        egui::Align::Max => egui::Layout::right_to_left(egui::Align::Center),
+        _ => egui::Layout::left_to_right(egui::Align::Center),
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ui.add(egui::Label::new(text).truncate().selectable(false))
+    })
+    .inner
+}
+
+/// `14:32` today, `28 Dec, 14:32` otherwise.
+pub fn clock(time: i64) -> String {
+    use chrono::TimeZone;
+    let Some(t) = chrono::Local.timestamp_opt(time, 0).single() else {
+        return String::new();
+    };
+    if t.date_naive() == chrono::Local::now().date_naive() {
+        t.format("%H:%M").to_string()
+    } else {
+        t.format("%-d %b, %H:%M").to_string()
+    }
+}
+
+pub fn date_time(time: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(time, 0)
+        .single()
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// Remaining time as `45s`, `12 min` or `3 h 05 min`.
+pub fn remaining(until: i64) -> String {
+    let left = (until - crate::services::quota::now()).max(0);
+    match left {
+        0..=59 => format!("{left}s"),
+        60..=3599 => format!("{} min", (left + 59) / 60),
+        _ => format!("{} h {:02} min", left / 3600, left % 3600 / 60),
+    }
+}
+
+/// Tells screen readers what a number or drop-down list without a text of its own is for.
+pub fn named(resp: egui::Response, label: &str) -> egui::Response {
+    resp.ctx
+        .accesskit_node_builder(resp.id, |node| node.set_label(label));
+    resp
+}
+
+/// Puts the cursor in a dialog's first field when nothing else has it.
+pub fn focus_first(ui: &egui::Ui, field: &egui::Response) {
+    if ui.memory(|m| m.focused().is_none()) {
+        field.request_focus();
+    }
+}
+
+/// One row of dialog buttons from the right edge. Takes no more than a button's height.
+pub fn button_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.horizontal(|ui| ui.with_layout(layout, add).inner).inner
 }

@@ -42,5 +42,8 @@ pub fn show_speed_sparkline(ui: &mut egui::Ui, history: &VecDeque<u64>, tokens: 
     } else {
         tokens.border
     };
-    painter.add(egui::Shape::line(points, Stroke::new(1.6_f32, stroke_color)));
+    painter.add(egui::Shape::line(
+        points,
+        Stroke::new(1.6_f32, stroke_color),
+    ));
 }

@@ -1,12 +1,11 @@
 use crate::transfer::{format_bytes, format_eta, format_speed, TransferItem};
+use crate::ui::task_list::{menu_actions, status_label, TaskAction};
 use crate::ui::theme::ThemeTokens;
 use egui::{Margin, RichText};
 
 pub enum DetailAction {
     Close,
-    OpenFolder,
-    CopyStreamUrl(String),
-    OpenStreamUrl(String),
+    Task(TaskAction),
 }
 
 pub fn show_task_detail(
@@ -51,7 +50,14 @@ pub fn show_task_detail(
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 detail_row(ui, "File", &item.name, tokens);
-                detail_row(ui, "Status", item.status.label(), tokens);
+                let status = match (&item.status, &item.wait) {
+                    (crate::transfer::TransferStatus::Failed(e), _) => format!("Failed: {e}"),
+                    (_, Some(w)) if status_label(item) == "Waiting" => {
+                        format!("Waiting: {}", w.reason)
+                    }
+                    _ => status_label(item).to_string(),
+                };
+                detail_row(ui, "Status", &status, tokens);
                 detail_row(ui, "Added", &item.created_at, tokens);
                 detail_row(ui, "Source", &item.source, tokens);
                 detail_row(
@@ -68,9 +74,9 @@ pub fn show_task_detail(
                 detail_row(ui, "ETA", &format_eta(item.eta_seconds()), tokens);
                 detail_row(
                     ui,
-                    "Slots",
+                    "Connections",
                     &format!(
-                        "{} active / {} configured",
+                        "{} open / {} configured",
                         item.active_slots, item.configured_slots
                     ),
                     tokens,
@@ -88,34 +94,27 @@ pub fn show_task_detail(
                     tokens,
                 );
 
-                if let Some(ref stream_url) = item.stream_url {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Local Stream URL")
-                            .size(12.0)
-                            .strong()
-                            .color(tokens.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new(stream_url)
-                            .size(12.0)
-                            .color(tokens.accent_text),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy URL").clicked() {
-                            action = Some(DetailAction::CopyStreamUrl(stream_url.clone()));
-                        }
-                        if ui.button("Open in Player").clicked() {
-                            action = Some(DetailAction::OpenStreamUrl(stream_url.clone()));
-                        }
-                    });
+                if let Some(link) = &item.public_link {
+                    detail_row(ui, "Public link", link, tokens);
+                }
+                if !item.labels.is_empty() {
+                    detail_row(ui, "Video", &item.labels.join(", "), tokens);
                 }
 
-                ui.add_space(10.0);
-                if ui.button("Open Destination Folder").clicked() {
-                    action = Some(DetailAction::OpenFolder);
-                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, task, danger) in menu_actions(item) {
+                        let text = RichText::new(label);
+                        let text = if danger {
+                            text.color(tokens.danger)
+                        } else {
+                            text
+                        };
+                        if ui.button(text).clicked() {
+                            action = Some(DetailAction::Task(task));
+                        }
+                    }
+                });
 
                 ui.add_space(14.0);
                 ui.label(

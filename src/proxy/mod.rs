@@ -1,390 +1,538 @@
-use crate::config::{ProxyProtocolHint, SmartProxyConfig};
-use reqwest::Client;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+//! SmartProxy: the proxy list, how each proxy has performed, and which one to use next.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProxyHealth {
-    Ready,
-    Active,
-    Cooldown509 { until: Instant },
-    Failed(String),
+pub mod parse;
+pub mod test;
+
+pub use parse::{display_url, list_scheme, normalize_proxy_url_with_scheme, parse_list_line};
+
+use crate::config::{ProxyProtocolHint, SmartProxyConfig};
+use crate::services::quota::now;
+use rand::seq::SliceRandom;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const FOREVER: i64 = i64::MAX;
+/// Measured speeds stop counting after this long.
+const SPEED_LIFETIME: i64 = 300;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Block {
+    #[default]
+    None,
+    /// Backing off after a connection problem.
+    Cooldown,
+    /// MEGA's quota for this exit address ran out.
+    Quota,
+    /// The proxy refused its credentials twice.
+    Credentials,
+    /// It failed a connectivity test.
+    Test,
+}
+
+/// How a request through a proxy ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Completed {
+        bytes: u64,
+        millis: u64,
+    },
+    /// Timed out or dropped mid-way.
+    Dropped,
+    /// DNS failure, refused connection or refused tunnel.
+    Unavailable,
+    /// HTTP 407.
+    CredentialsRejected,
+    Quota(i64),
+    /// MEGA answered with an error that isn't the proxy's fault.
+    Service,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyStats {
+    pub successes: u64,
+    pub failures: u64,
+    /// The last 16 connection results, newest in bit 0.
+    recent: u16,
+    observations: u32,
+    pub verified: bool,
+    pub speed_bps: u64,
+    speed_at: i64,
+    pub blocked_until: i64,
+    pub block: Block,
+    streak: u32,
+    credentials_refused: bool,
+    pub latency_ms: Option<u64>,
+    pub last_checked: Option<i64>,
+    pub last_error: Option<String>,
+    pub test_failed: bool,
+}
+
+impl ProxyStats {
+    fn observe(&mut self, ok: bool) {
+        self.recent = (self.recent << 1) | ok as u16;
+        self.observations = (self.observations + 1).min(16);
+    }
+
+    pub fn is_blocked(&self, now: i64) -> bool {
+        self.blocked_until > now
+    }
+
+    /// 0 to 100: reliability (60), measured speed (30) and confirmed successes (10).
+    pub fn score(&self, now: i64, sharing: u64) -> u32 {
+        if !self.verified || self.is_blocked(now) || self.observations == 0 {
+            return 0;
+        }
+        let good = self.recent.count_ones();
+        let reliability = 60 * good / self.observations;
+        let rate = if now - self.speed_at < SPEED_LIFETIME {
+            self.speed_bps / (sharing + 1)
+        } else {
+            0
+        };
+        let scale = rate + 512 * 1024;
+        let speed = ((30 * rate + scale / 2) / scale) as u32;
+        reliability + good.min(10) + speed
+    }
+
+    /// One star per 20 points, rounded up. `None` for proxies that were never tried.
+    pub fn stars(&self, now: i64) -> Option<u32> {
+        match self.score(now, 0) {
+            0 => None,
+            s => Some(s.div_ceil(20).min(5)),
+        }
+    }
+
+    fn record(&mut self, outcome: Outcome, now: i64, max_block: i64) {
+        match outcome {
+            Outcome::Completed { bytes, millis } => {
+                self.successes += 1;
+                if self.is_blocked(now) {
+                    return;
+                }
+                self.observe(true);
+                self.verified = true;
+                self.test_failed = false;
+                self.credentials_refused = false;
+                self.streak = 0;
+                self.block = Block::None;
+                self.last_error = None;
+                // Small tails mostly measure connection setup.
+                if bytes >= 64 * 1024 && millis > 0 {
+                    let rate = bytes * 1000 / millis;
+                    let fresh = self.speed_bps > 0 && now - self.speed_at < SPEED_LIFETIME;
+                    self.speed_bps = if fresh {
+                        (3 * self.speed_bps + rate) / 4
+                    } else {
+                        rate
+                    };
+                    self.speed_at = now;
+                }
+            }
+            Outcome::Dropped | Outcome::Unavailable | Outcome::CredentialsRejected => {
+                self.failures += 1;
+                self.verified = false;
+                self.speed_bps = 0;
+                // Parallel failures of one incident count once.
+                if self.is_blocked(now) {
+                    return;
+                }
+                self.observe(false);
+                let refused = outcome == Outcome::CredentialsRejected;
+                if refused && self.credentials_refused {
+                    self.block = Block::Credentials;
+                    self.blocked_until = FOREVER;
+                    return;
+                }
+                self.credentials_refused = refused;
+                let delay = if outcome == Outcome::Dropped {
+                    let first = if self.successes > 0 { 10 } else { 30 };
+                    (first << self.streak).min(max_block)
+                } else {
+                    max_block
+                };
+                self.streak = (self.streak + 1).min(9);
+                self.block = Block::Cooldown;
+                self.blocked_until = now + delay;
+            }
+            Outcome::Quota(seconds) => {
+                let until = now + seconds.max(60);
+                if self.blocked_until < until {
+                    self.block = Block::Quota;
+                    self.blocked_until = until;
+                }
+            }
+            Outcome::Service | Outcome::Cancelled => {}
+        }
+    }
+
+    fn unblock(&mut self) {
+        self.block = Block::None;
+        self.blocked_until = 0;
+        self.streak = 0;
+        self.credentials_refused = false;
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ProxyEntry {
     pub url: String,
-    pub health: ProxyHealth,
-    pub latency_ms: Option<u64>,
-    pub successes: u64,
-    pub failures: u64,
+    pub stats: ProxyStats,
+    pub active: u64,
 }
 
-#[derive(Debug)]
+/// What is saved between runs.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedPool {
+    stats: HashMap<String, ProxyStats>,
+    /// Last good contents of each remote list.
+    lists: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
 pub struct SmartProxyPool {
-    pub enabled: bool,
-    pub force_smart_proxy: bool,
-    pub auto_rotate_on_509: bool,
-    pub timeout_seconds: u64,
-    pub ban_time_seconds: u64,
+    pub cfg: SmartProxyConfig,
     pub entries: Vec<ProxyEntry>,
-    cursor: usize,
-    pub last_refresh_error: Option<String>,
-    pub last_refresh_status: Option<String>,
+    index: HashMap<String, usize>,
+    lists: HashMap<String, Vec<String>>,
+    /// Stats of proxies that are not in the current list, in case they come back.
+    parked: HashMap<String, ProxyStats>,
     pub refreshing: bool,
-    pub testing: bool,
-    pub test_stop_flag: Arc<AtomicBool>,
-    pub tested_count: Arc<AtomicUsize>,
-    pub test_total: usize,
-    pub last_refreshed_at: Option<Instant>,
-}
-
-impl Default for SmartProxyPool {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            force_smart_proxy: false,
-            auto_rotate_on_509: true,
-            timeout_seconds: 5,
-            ban_time_seconds: 300,
-            entries: Vec::new(),
-            cursor: 0,
-            last_refresh_error: None,
-            last_refresh_status: None,
-            refreshing: false,
-            testing: false,
-            test_stop_flag: Arc::new(AtomicBool::new(false)),
-            tested_count: Arc::new(AtomicUsize::new(0)),
-            test_total: 0,
-            last_refreshed_at: None,
-        }
-    }
+    pub last_refresh: Option<i64>,
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub test: test::TestState,
+    dirty: bool,
 }
 
 impl SmartProxyPool {
-    pub fn from_config(cfg: &SmartProxyConfig) -> Self {
+    pub fn new(cfg: &SmartProxyConfig, saved: SavedPool) -> Self {
         let mut pool = Self {
-            enabled: cfg.enabled,
-            force_smart_proxy: cfg.force_smart_proxy,
-            auto_rotate_on_509: cfg.auto_rotate_on_509,
-            timeout_seconds: cfg.timeout_seconds.max(1),
-            ban_time_seconds: cfg.ban_time_seconds.max(10),
+            cfg: cfg.clone(),
+            lists: saved.lists,
+            parked: saved.stats,
             ..Default::default()
         };
-        pool.replace_proxies(cfg.manual_proxies.iter().map(String::as_str), "http");
+        pool.rebuild();
         pool
     }
 
-    pub fn sync_settings(&mut self, cfg: &SmartProxyConfig) {
-        self.enabled = cfg.enabled;
-        self.force_smart_proxy = cfg.force_smart_proxy;
-        self.auto_rotate_on_509 = cfg.auto_rotate_on_509;
-        self.timeout_seconds = cfg.timeout_seconds.max(1);
-        self.ban_time_seconds = cfg.ban_time_seconds.max(10);
+    pub fn configure(&mut self, cfg: &SmartProxyConfig) {
+        self.cfg = cfg.clone();
     }
 
-    pub fn replace_proxies<'a>(
-        &mut self,
-        raw_list: impl Iterator<Item = &'a str>,
-        default_scheme: &str,
-    ) {
+    /// Rebuilds the list from the manual entries and every saved list. Manual entries win
+    /// over the same address in a list, and results are kept for unchanged proxies.
+    pub fn rebuild(&mut self) {
+        let active: HashMap<String, u64> = self
+            .entries
+            .drain(..)
+            .map(|e| {
+                self.parked.insert(e.url.clone(), e.stats);
+                (e.url, e.active)
+            })
+            .collect();
         let mut seen = HashSet::new();
-        let mut next = Vec::new();
-        for item in raw_list {
-            if let Some(normalized) = normalize_proxy_url_with_scheme(item, default_scheme) {
-                if seen.insert(normalized.clone()) {
-                    next.push(ProxyEntry {
-                        url: normalized,
-                        health: ProxyHealth::Ready,
-                        latency_ms: None,
-                        successes: 0,
-                        failures: 0,
-                    });
+        let mut urls = Vec::new();
+        for line in &self.cfg.manual_proxies {
+            urls.extend(normalize_proxy_url_with_scheme(line, "http"));
+        }
+        let sources: Vec<String> = self
+            .cfg
+            .remote_sources
+            .iter()
+            .map(|s| s.url.clone())
+            .collect();
+        self.lists.retain(|url, _| sources.contains(url));
+        for source in &sources {
+            urls.extend(self.lists.get(source).into_iter().flatten().cloned());
+        }
+        // A list that rotates a blocked proxy out must not silently unblock it later.
+        if !sources.is_empty() {
+            urls.extend(
+                self.parked
+                    .iter()
+                    .filter(|(_, s)| s.blocked_until == FOREVER)
+                    .map(|(u, _)| u.clone()),
+            );
+        }
+        for url in urls {
+            if seen.insert(display_url(&url)) {
+                let stats = self.parked.remove(&url).unwrap_or_default();
+                let active = active.get(&url).copied().unwrap_or(0);
+                self.entries.push(ProxyEntry { url, stats, active });
+            }
+        }
+        self.reindex();
+        self.dirty = true;
+    }
+
+    fn reindex(&mut self) {
+        self.index = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.url.clone(), i))
+            .collect();
+    }
+
+    pub fn set_list(&mut self, source: &str, proxies: Vec<String>) {
+        self.lists.insert(source.to_string(), proxies);
+    }
+
+    pub fn list_len(&self, source: &str) -> usize {
+        self.lists.get(source).map_or(0, Vec::len)
+    }
+
+    pub fn get(&self, url: &str) -> Option<&ProxyEntry> {
+        self.entries.get(*self.index.get(url)?)
+    }
+
+    fn get_mut(&mut self, url: &str) -> Option<&mut ProxyEntry> {
+        let i = *self.index.get(url)?;
+        self.dirty = true;
+        self.entries.get_mut(i)
+    }
+
+    /// Reserves the best proxy that is free right now. Idle proxies come first, ranked by
+    /// score; a proven busy one is shared only when nothing idle is left.
+    pub fn acquire(&mut self, avoid: Option<&str>) -> Option<String> {
+        let now = now();
+        let usable: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
+                !e.stats.is_blocked(now) && Some(e.url.as_str()) != avoid
+            })
+            .collect();
+        let rank = |i: &usize| {
+            let e = &self.entries[*i];
+            e.stats.score(now, e.active)
+        };
+        let idle: Vec<usize> = usable
+            .iter()
+            .copied()
+            .filter(|&i| self.entries[i].active == 0)
+            .collect();
+        let best = idle.iter().map(rank).max();
+        let chosen = match best {
+            Some(best) => {
+                let equal: Vec<usize> = idle.into_iter().filter(|i| rank(i) == best).collect();
+                if self.cfg.random_order {
+                    equal.choose(&mut rand::thread_rng()).copied()
+                } else {
+                    equal.first().copied()
                 }
             }
-        }
-        self.entries = next;
-        self.cursor = 0;
+            None => usable
+                .into_iter()
+                .filter(|&i| self.entries[i].stats.verified)
+                .max_by_key(|i| (rank(i), std::cmp::Reverse(self.entries[*i].active))),
+        }?;
+        self.entries[chosen].active += 1;
+        Some(self.entries[chosen].url.clone())
     }
 
-    pub fn append_proxies<'a>(
-        &mut self,
-        raw_list: impl Iterator<Item = &'a str>,
-        default_scheme: &str,
-    ) -> usize {
-        let mut seen: HashSet<String> = self.entries.iter().map(|e| e.url.clone()).collect();
-        let mut added = 0usize;
-        for item in raw_list {
-            if let Some(normalized) = normalize_proxy_url_with_scheme(item, default_scheme) {
-                if seen.insert(normalized.clone()) {
-                    self.entries.push(ProxyEntry {
-                        url: normalized,
-                        health: ProxyHealth::Ready,
-                        latency_ms: None,
-                        successes: 0,
-                        failures: 0,
-                    });
-                    added += 1;
-                }
-            }
-        }
-        added
-    }
-
-    /// Returns the next available proxy URL, prioritizing verified low-latency proxies first.
-    pub fn next_available(&mut self) -> Option<String> {
-        if !self.enabled || self.entries.is_empty() {
-            return None;
-        }
-        let now = Instant::now();
-        let count = self.entries.len();
-
-        // First pass: prefer already-verified working proxies.
-        for offset in 0..count {
-            let idx = (self.cursor + offset) % count;
-            let entry = &mut self.entries[idx];
-            if entry.latency_ms.is_none() {
-                continue;
-            }
-            match &entry.health {
-                ProxyHealth::Cooldown509 { until } if *until > now => continue,
-                ProxyHealth::Cooldown509 { .. } => entry.health = ProxyHealth::Ready,
-                ProxyHealth::Failed(_) => continue,
-                ProxyHealth::Ready | ProxyHealth::Active => {}
-            }
-            entry.health = ProxyHealth::Active;
-            self.cursor = (idx + 1) % count;
-            return Some(entry.url.clone());
-        }
-
-        // Second pass: fall back to any ready untested proxy.
-        for offset in 0..count {
-            let idx = (self.cursor + offset) % count;
-            let entry = &mut self.entries[idx];
-            match &entry.health {
-                ProxyHealth::Cooldown509 { until } if *until > now => continue,
-                ProxyHealth::Cooldown509 { .. } => entry.health = ProxyHealth::Ready,
-                ProxyHealth::Failed(_) => continue,
-                ProxyHealth::Ready | ProxyHealth::Active => {}
-            }
-            entry.health = ProxyHealth::Active;
-            self.cursor = (idx + 1) % count;
-            return Some(entry.url.clone());
-        }
-        None
-    }
-
-    pub fn mark_509(&mut self, proxy_url: &str) {
-        let until = Instant::now() + Duration::from_secs(self.ban_time_seconds.max(10));
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.url == proxy_url) {
-            entry.health = ProxyHealth::Cooldown509 { until };
-            entry.failures += 1;
+    pub fn release(&mut self, url: &str, outcome: Outcome) {
+        let max_block = self.cfg.ban_time_seconds.clamp(1, 3600) as i64;
+        if let Some(e) = self.get_mut(url) {
+            e.active = e.active.saturating_sub(1);
+            e.stats.record(outcome, now(), max_block);
         }
     }
 
-    pub fn mark_failed(&mut self, proxy_url: &str, reason: String) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.url == proxy_url) {
-            entry.health = ProxyHealth::Failed(reason);
-            entry.latency_ms = None;
-            entry.failures += 1;
+    /// Records a finished block while keeping the reservation.
+    pub fn report(&mut self, url: &str, outcome: Outcome) {
+        if let Some(e) = self.get_mut(url) {
+            e.active += 1;
         }
+        self.release(url, outcome);
     }
 
-    pub fn mark_success(&mut self, proxy_url: &str) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.url == proxy_url) {
-            entry.health = ProxyHealth::Ready;
-            entry.successes += 1;
-        }
-    }
-
-    pub fn mark_tested(&mut self, proxy_url: &str, latency_ms: Result<u64, String>) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.url == proxy_url) {
-            match latency_ms {
-                Ok(ms) => {
-                    entry.health = ProxyHealth::Ready;
-                    entry.latency_ms = Some(ms);
-                    entry.successes += 1;
-                }
-                Err(reason) => {
-                    entry.health = ProxyHealth::Failed(reason);
-                    entry.latency_ms = None;
-                    entry.failures += 1;
-                }
-            }
-        }
-    }
-
-    pub fn sort_by_fastest(&mut self) {
+    pub fn has_idle_spare(&self) -> bool {
+        let now = now();
         self.entries
-            .sort_by_key(|e| match (&e.health, e.latency_ms) {
-                (ProxyHealth::Ready | ProxyHealth::Active, Some(ms)) => (0u8, ms),
-                (ProxyHealth::Ready | ProxyHealth::Active, None) => (1u8, u64::MAX),
-                (ProxyHealth::Cooldown509 { .. }, _) => (2u8, u64::MAX),
-                (ProxyHealth::Failed(_), _) => (3u8, u64::MAX),
-            });
-        self.cursor = 0;
+            .iter()
+            .any(|e| e.active == 0 && !e.stats.is_blocked(now))
     }
 
-    pub fn reset_all_health(&mut self) {
-        for entry in &mut self.entries {
-            entry.health = ProxyHealth::Ready;
+    /// When the first timed block ends, if every proxy is blocked right now.
+    pub fn next_ready(&self) -> Option<i64> {
+        self.entries
+            .iter()
+            .map(|e| e.stats.blocked_until)
+            .filter(|t| *t != FOREVER)
+            .min()
+    }
+
+    pub fn note_error(&mut self, url: &str, text: &str) {
+        if let Some(e) = self.get_mut(url) {
+            e.stats.last_error = Some(text.to_string());
         }
     }
 
-    pub fn remove_failed(&mut self) {
+    pub fn finish_test(&mut self, url: &str, result: Result<u64, (Outcome, String)>) {
+        let max_block = self.cfg.ban_time_seconds.clamp(1, 3600) as i64;
+        let block_failures = self.cfg.block_failed_tests;
+        let Some(e) = self.get_mut(url) else {
+            return;
+        };
+        let now = now();
+        let stats = &mut e.stats;
+        stats.last_checked = Some(now);
+        match result {
+            Ok(ms) => {
+                stats.unblock();
+                stats.latency_ms = Some(ms);
+                stats.record(
+                    Outcome::Completed {
+                        bytes: 0,
+                        millis: ms,
+                    },
+                    now,
+                    max_block,
+                );
+            }
+            Err((outcome, text)) => {
+                stats.unblock();
+                stats.record(outcome, now, max_block);
+                stats.verified = false;
+                stats.test_failed = true;
+                stats.latency_ms = None;
+                stats.last_error = Some(text);
+                if block_failures {
+                    stats.block = Block::Test;
+                    stats.blocked_until = FOREVER;
+                }
+            }
+        }
+    }
+
+    pub fn unblock(&mut self, url: &str) {
+        if let Some(e) = self.get_mut(url) {
+            e.stats.unblock();
+        }
+    }
+
+    pub fn unblock_all(&mut self) {
+        self.entries.iter_mut().for_each(|e| e.stats.unblock());
+        self.dirty = true;
+    }
+
+    /// Clears scores, statistics and test results. Blocks from tests and running waits stay.
+    pub fn reset_ranking(&mut self) {
+        let now = now();
+        for e in &mut self.entries {
+            let old = std::mem::take(&mut e.stats);
+            if old.is_blocked(now) && old.block != Block::Credentials {
+                e.stats.block = old.block;
+                e.stats.blocked_until = old.blocked_until;
+                e.stats.test_failed = old.block == Block::Test;
+                e.stats.last_error = old.last_error;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Removes a proxy from the list. Entries that came from a remote list return at the
+    /// next refresh.
+    pub fn remove(&mut self, urls: &HashSet<String>) {
+        self.entries.retain(|e| !urls.contains(&e.url));
+        self.parked.retain(|u, _| !urls.contains(u));
+        for list in self.lists.values_mut() {
+            list.retain(|u| !urls.contains(u));
+        }
+        self.reindex();
+        self.dirty = true;
+    }
+
+    pub fn failed_urls(&self) -> HashSet<String> {
         self.entries
-            .retain(|e| !matches!(e.health, ProxyHealth::Failed(_)));
-        self.cursor = 0;
+            .iter()
+            .filter(|e| e.stats.test_failed || e.stats.blocked_until == FOREVER)
+            .map(|e| e.url.clone())
+            .collect()
     }
 
     pub fn available_count(&self) -> usize {
-        let now = Instant::now();
+        let now = now();
+        let free = |e: &&ProxyEntry| !e.stats.is_blocked(now);
+        self.entries.iter().filter(free).count()
+    }
+
+    pub fn blocked_count(&self) -> usize {
+        self.entries.len() - self.available_count()
+    }
+
+    pub fn working(&self) -> impl Iterator<Item = &ProxyEntry> {
+        let now = now();
         self.entries
             .iter()
-            .filter(|e| match &e.health {
-                ProxyHealth::Ready | ProxyHealth::Active => true,
-                ProxyHealth::Cooldown509 { until } => *until <= now,
-                ProxyHealth::Failed(_) => false,
-            })
-            .count()
+            .filter(move |e| e.stats.verified && !e.stats.is_blocked(now))
     }
 
-    pub fn verified_working_count(&self) -> usize {
-        self.entries
+    /// Addresses only: exports never contain credentials.
+    pub fn export(&self, working_only: bool) -> String {
+        let lines: Vec<String> = if working_only {
+            self.working().map(|e| display_url(&e.url)).collect()
+        } else {
+            self.entries.iter().map(|e| display_url(&e.url)).collect()
+        };
+        lines.join("\n") + "\n"
+    }
+
+    pub fn take_changes(&mut self) -> Option<SavedPool> {
+        if !std::mem::take(&mut self.dirty) {
+            return None;
+        }
+        let mut stats: HashMap<String, ProxyStats> = self
+            .entries
             .iter()
-            .filter(|e| {
-                matches!(e.health, ProxyHealth::Ready | ProxyHealth::Active)
-                    && e.latency_ms.is_some()
-            })
-            .count()
-    }
-
-    pub fn failed_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| matches!(e.health, ProxyHealth::Failed(_)))
-            .count()
-    }
-}
-
-/// Infers the default proxy scheme from a remote proxy list URL (e.g. `socks5.txt` -> `socks5h`).
-pub fn infer_scheme_from_url(url: &str, hint: ProxyProtocolHint) -> &'static str {
-    match hint {
-        ProxyProtocolHint::Http => "http",
-        ProxyProtocolHint::Socks4 => "socks4",
-        ProxyProtocolHint::Socks5 => "socks5h",
-        ProxyProtocolHint::Auto => {
-            let lower = url.to_ascii_lowercase();
-            if lower.contains("socks5") {
-                "socks5h"
-            } else if lower.contains("socks4") {
-                // SOCKS4 servers reject a SOCKS5 handshake, so these must keep their own scheme.
-                "socks4"
-            } else if lower.contains("socks") && !lower.contains("http.txt") {
-                "socks5h"
-            } else {
-                "http"
-            }
-        }
+            .filter(|e| e.stats != ProxyStats::default())
+            .map(|e| (e.url.clone(), e.stats.clone()))
+            .collect();
+        stats.extend(
+            self.parked
+                .iter()
+                .filter(|(_, s)| s.successes > 0 || s.blocked_until == FOREVER)
+                .take(20_000)
+                .map(|(u, s)| (u.clone(), s.clone())),
+        );
+        Some(SavedPool {
+            stats,
+            lists: self.lists.clone(),
+        })
     }
 }
 
-#[cfg(test)]
-pub fn normalize_proxy_url(raw: &str) -> Option<String> {
-    normalize_proxy_url_with_scheme(raw, "http")
-}
-
-/// Parses proxy lines: `IP:Port`, `IP:Port:User:Pass`, `http://...`, `socks5://...`, `socks5h://...`.
-pub fn normalize_proxy_url_with_scheme(raw: &str, default_scheme: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    // Skip remote list URLs that end in .txt/.list or point to github/pastebin rather than a proxy port.
-    if is_remote_list_url(trimmed) {
-        return None;
-    }
-    if trimmed.contains("://") {
-        // Upgrade plain `socks5://` to `socks5h://` so DNS queries also route through the proxy.
-        if let Some(rest) = trimmed.strip_prefix("socks5://") {
-            return Some(format!("socks5h://{rest}"));
-        }
-        return Some(trimmed.to_string());
-    }
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    match parts.len() {
-        2 => {
-            let host = parts[0].trim();
-            let port: u16 = parts[1].trim().parse().ok()?;
-            if host.is_empty() || port == 0 {
-                return None;
-            }
-            Some(format!("{default_scheme}://{host}:{port}"))
-        }
-        4 => {
-            let host = parts[0].trim();
-            let port: u16 = parts[1].trim().parse().ok()?;
-            if host.is_empty() || port == 0 {
-                return None;
-            }
-            Some(format!(
-                "{default_scheme}://{}:{}@{host}:{port}",
-                parts[2].trim(),
-                parts[3].trim()
-            ))
-        }
-        _ => None,
-    }
-}
-
-pub fn is_remote_list_url(line: &str) -> bool {
-    let lower = line.trim().to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return false;
-    }
-    if let Ok(parsed) = url::Url::parse(line.trim()) {
-        // A proxy address has host + explicit port and empty or "/" path; a list URL has a path.
-        let path = parsed.path();
-        if path.len() > 1 || parsed.query().is_some() {
-            return true;
-        }
-    }
-    false
-}
+const USER_AGENT: &str = concat!("MegaRiver/", env!("CARGO_PKG_VERSION"));
 
 pub fn build_http_client(proxy_url: Option<&str>) -> Result<Client, String> {
-    build_http_client_with_timeout(proxy_url, 20)
+    build(proxy_url, 20, None)
 }
 
-pub fn build_http_client_with_timeout(
-    proxy_url: Option<&str>,
-    timeout_secs: u64,
-) -> Result<Client, String> {
-    let secs = timeout_secs.max(1);
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(secs))
-        .user_agent("MegaRiver/0.2");
-
-    if let Some(p) = proxy_url {
-        builder = with_proxy(builder, p)?;
-    }
-
-    builder
-        .build()
-        .map_err(|e| format!("Failed to construct HTTP client: {e}"))
-}
-
-/// Client for one download slot. It is kept for every chunk the slot fetches, so the
-/// connection stays open between chunks instead of reconnecting for each one. A stalled
-/// transfer fails after 30 seconds without data rather than hanging the slot.
+/// Client for one download slot. It is kept for every block the slot fetches, so the
+/// connection stays open between them. A stalled transfer fails after 30 seconds without
+/// data rather than hanging the slot.
 pub fn build_download_client(proxy_url: Option<&str>, connect_secs: u64) -> Result<Client, String> {
+    build(proxy_url, connect_secs, Some(Duration::from_secs(30)))
+}
+
+fn build(proxy_url: Option<&str>, connect: u64, read: Option<Duration>) -> Result<Client, String> {
     let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(connect_secs.max(1)))
-        .read_timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(connect.max(1)))
         .tcp_nodelay(true)
-        .user_agent("MegaRiver/0.2");
+        // Only the proxies configured in the app apply, never the environment's.
+        .no_proxy()
+        .user_agent(USER_AGENT);
+    if let Some(t) = read {
+        // One connection per slot: HTTP/2 would fold the slots into a single stream.
+        builder = builder.read_timeout(t).http1_only();
+    }
     if let Some(p) = proxy_url {
         builder = with_proxy(builder, p)?;
     }
@@ -393,12 +541,12 @@ pub fn build_download_client(proxy_url: Option<&str>, connect_secs: u64) -> Resu
         .map_err(|e| format!("Failed to construct HTTP client: {e}"))
 }
 
-fn with_proxy(
+pub(crate) fn with_proxy(
     builder: reqwest::ClientBuilder,
     proxy_url: &str,
 ) -> Result<reqwest::ClientBuilder, String> {
-    let proxy =
-        reqwest::Proxy::all(proxy_url).map_err(|e| format!("Invalid proxy '{proxy_url}': {e}"))?;
+    let proxy = reqwest::Proxy::all(proxy_url)
+        .map_err(|_| format!("Invalid proxy address {}", display_url(proxy_url)))?;
     let builder = builder.proxy(proxy);
     // Plain SOCKS4 resolves the target locally and sends the first address. MEGA publishes
     // AAAA records first, and SOCKS4 cannot carry IPv6, so those proxies would all fail.
@@ -424,147 +572,54 @@ impl reqwest::dns::Resolve for Ipv4OnlyResolver {
     }
 }
 
-/// GitHub "blob" links (what you get copying the address bar on a file page) return the
-/// HTML page that displays the file, which contains no proxies. Rewrites
-/// `https://github.com/<owner>/<repo>/blob/<ref>/<path>` (or `/raw/`) to the raw file URL.
-/// Any other URL is returned trimmed and unchanged.
-pub fn to_raw_list_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Ok(parsed) = url::Url::parse(trimmed) {
-        if matches!(
-            parsed.host_str(),
-            Some("github.com") | Some("www.github.com")
-        ) {
-            let segs: Vec<&str> = parsed.path().trim_start_matches('/').split('/').collect();
-            if segs.len() >= 5 && matches!(segs[2], "blob" | "raw") {
-                return format!(
-                    "https://raw.githubusercontent.com/{}/{}/{}",
-                    segs[0],
-                    segs[1],
-                    segs[3..].join("/")
-                );
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
-/// Fetches a remote proxy list URL and normalizes every entry with the inferred or chosen protocol.
-pub async fn fetch_remote_proxy_list_with_hint(
+/// Downloads a proxy list and normalizes every entry.
+pub async fn fetch_proxy_list(
+    client: &Client,
     url: &str,
     hint: ProxyProtocolHint,
-) -> Result<(Vec<String>, &'static str), String> {
-    let raw_url = to_raw_list_url(url);
-    let trimmed = raw_url.as_str();
-    if trimmed.is_empty() {
-        return Err("Enter a proxy list URL first.".into());
-    }
-    let client = build_http_client(None)?;
-    let resp = client
-        .get(trimmed)
+) -> Result<Vec<String>, String> {
+    const MAX_LIST: usize = 16 * 1024 * 1024;
+    let mut resp = client
+        .get(url)
+        .timeout(Duration::from_secs(60))
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch proxy list: {e}"))?;
-
+        .map_err(|e| format!("could not be downloaded: {}", error_chain(&e.without_url())))?;
     if !resp.status().is_success() {
-        return Err(format!("Proxy list server returned HTTP {}", resp.status()));
+        return Err(format!("the server returned HTTP {}", resp.status()));
     }
-
-    let text = resp
-        .text()
+    let mut body = Vec::new();
+    while let Some(part) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read proxy list body: {e}"))?;
-
-    let scheme = infer_scheme_from_url(trimmed, hint);
+        .map_err(|e| e.without_url().to_string())?
+    {
+        body.extend_from_slice(&part);
+        if body.len() > MAX_LIST {
+            return Err("the list is larger than 16 MB".into());
+        }
+    }
+    let scheme = list_scheme(url, hint);
     let mut seen = HashSet::new();
-    let mut proxies = Vec::new();
-    for line in text.lines() {
-        if let Some(norm) = normalize_proxy_url_with_scheme(line, scheme) {
-            if seen.insert(norm.clone()) {
-                proxies.push(norm);
-            }
-        }
-    }
-
+    let proxies: Vec<String> = String::from_utf8_lossy(&body)
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|line| normalize_proxy_url_with_scheme(line, scheme))
+        .filter(|p| seen.insert(display_url(p)))
+        .collect();
     if proxies.is_empty() {
-        return Err("Remote proxy list contained no valid IP:Port or proxy URL entries".into());
+        return Err("it contains no proxies".into());
     }
-    Ok((proxies, scheme))
+    Ok(proxies)
 }
 
-/// Concurrently probes proxies against MEGA's API host, supporting cancellation and live progress.
-pub async fn batch_test_proxies(pool_arc: Arc<RwLock<SmartProxyPool>>) {
-    let (urls, timeout_secs, stop_flag, tested_counter) = {
-        let Ok(mut pool) = pool_arc.write() else {
-            return;
-        };
-        if pool.testing {
-            return;
-        }
-        pool.testing = true;
-        pool.test_stop_flag.store(false, Ordering::Relaxed);
-        pool.tested_count.store(0, Ordering::Relaxed);
-        let urls: Vec<String> = pool.entries.iter().map(|e| e.url.clone()).collect();
-        pool.test_total = urls.len();
-        (
-            urls,
-            pool.timeout_seconds.max(2),
-            Arc::clone(&pool.test_stop_flag),
-            Arc::clone(&pool.tested_count),
-        )
-    };
-
-    let sem = Arc::new(tokio::sync::Semaphore::new(128));
-    let mut handles = Vec::with_capacity(urls.len());
-
-    for url in urls {
-        let sem = Arc::clone(&sem);
-        let pool_inner = Arc::clone(&pool_arc);
-        let stop = Arc::clone(&stop_flag);
-        let counter = Arc::clone(&tested_counter);
-        handles.push(tokio::spawn(async move {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let _permit = sem.acquire().await;
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let result = probe_single_proxy(&url, timeout_secs).await;
-            counter.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut pool) = pool_inner.write() {
-                pool.mark_tested(&url, result);
-            }
-        }));
-    }
-
-    for h in handles {
-        let _ = h.await;
-    }
-
-    if let Ok(mut pool) = pool_arc.write() {
-        pool.sort_by_fastest();
-        pool.testing = false;
-        let working = pool.verified_working_count();
-        let total = pool.entries.len();
-        if working == 0 && total > 0 {
-            pool.last_refresh_status = None;
-            pool.last_refresh_error = Some(format!(
-                "None of the {total} proxies reached MEGA. Try another list or a longer timeout."
-            ));
-        } else {
-            pool.last_refresh_status = Some(format!(
-                "{working} of {total} proxies reached MEGA. Downloads use the fastest first."
-            ));
-        }
-    }
-}
-
-/// A few words for the pool list; the full chain from `error_chain` goes in the tooltip.
+/// A few words for the list; the full reason goes in the tooltip.
 pub fn short_failure(reason: &str) -> String {
     let lower = reason.to_ascii_lowercase();
     let known = [
         ("509", "MEGA quota (509)"),
+        ("407", "login refused (407)"),
+        ("proxy authentication required", "login refused (407)"),
         ("timed out", "timed out"),
         ("deadline has elapsed", "timed out"),
         ("no route to host", "no route to host"),
@@ -575,7 +630,8 @@ pub fn short_failure(reason: &str) -> String {
         ("handshake", "handshake failed"),
         ("certificate", "TLS certificate error"),
         ("tls", "TLS error"),
-        ("invalid proxy", "invalid proxy address"),
+        ("unsuccessful", "tunnel refused"),
+        ("invalid proxy", "invalid address"),
     ];
     for (needle, summary) in known {
         if lower.contains(needle) {
@@ -591,9 +647,31 @@ pub fn short_failure(reason: &str) -> String {
     s
 }
 
+/// Sorts a failed request into who caused it.
+pub fn classify_error(text: &str) -> Outcome {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("proxy authentication required") || lower.contains("407") {
+        Outcome::CredentialsRejected
+    } else if [
+        "refused",
+        "unsuccessful",
+        "dns error",
+        "failed to lookup",
+        "no route",
+        "invalid proxy",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        Outcome::Unavailable
+    } else {
+        Outcome::Dropped
+    }
+}
+
 /// reqwest's top-level message ("error sending request") hides the useful cause,
 /// such as a SOCKS handshake rejection or TLS failure, which lives in `source()`.
-fn error_chain(err: &dyn std::error::Error) -> String {
+pub fn error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
     let mut src = err.source();
     while let Some(cause) = src {
@@ -604,234 +682,120 @@ fn error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
-async fn probe_single_proxy(proxy_url: &str, timeout_secs: u64) -> Result<u64, String> {
-    // MEGA answers this HEAD with a 301. That response already proves the proxy works;
-    // following the redirect would add a second connection through the proxy and fail
-    // slow-but-working free proxies on the timeout.
-    let builder = Client::builder()
-        .connect_timeout(Duration::from_secs(timeout_secs.max(1)))
-        .user_agent("MegaRiver/0.2")
-        .redirect(reqwest::redirect::Policy::none());
-    let client = with_proxy(builder, proxy_url)?
-        .build()
-        .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;
-    let started = Instant::now();
-    let resp = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        client.head("https://g.api.mega.co.nz/").send(),
-    )
-    .await
-    .map_err(|_| format!("Timed out ({timeout_secs}s)"))?
-    .map_err(|e| format!("Connect error: {}", error_chain(&e)))?;
-
-    let ms = started.elapsed().as_millis() as u64;
-    if resp.status().as_u16() == 509 {
-        return Err("HTTP 509 quota".into());
-    }
-    Ok(ms)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn detects_socks5_from_github_url_and_normalizes_plain_lines() {
-        let url = "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt";
-        let scheme = infer_scheme_from_url(url, ProxyProtocolHint::Auto);
-        assert_eq!(scheme, "socks5h");
-        assert_eq!(
-            normalize_proxy_url_with_scheme("88.204.19.8:7080\r", scheme),
-            Some("socks5h://88.204.19.8:7080".into())
-        );
-
-        let http_url = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt";
-        assert_eq!(
-            infer_scheme_from_url(http_url, ProxyProtocolHint::Auto),
-            "http"
-        );
-        assert_eq!(
-            infer_scheme_from_url(http_url, ProxyProtocolHint::Socks5),
-            "socks5h"
-        );
-
-        let socks4_url = "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks4.txt";
-        assert_eq!(
-            infer_scheme_from_url(socks4_url, ProxyProtocolHint::Auto),
-            "socks4"
-        );
-        assert_eq!(
-            normalize_proxy_url_with_scheme("1.2.3.4:4145", "socks4"),
-            Some("socks4://1.2.3.4:4145".into())
-        );
-        assert!(build_http_client(Some("socks4://1.2.3.4:4145")).is_ok());
+    fn pool(lines: &[&str]) -> SmartProxyPool {
+        let cfg = SmartProxyConfig {
+            enabled: true,
+            manual_proxies: lines.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        SmartProxyPool::new(&cfg, SavedPool::default())
     }
+
+    const GOOD: Outcome = Outcome::Completed {
+        bytes: 8 << 20,
+        millis: 1000,
+    };
 
     #[test]
     fn summarizes_long_proxy_failures() {
         let long = "Connect error: error sending request for url (https://g.api.mega.co.nz/): client error (Connect): tunnel error: failed to create underlying connection: tcp connect error: No route to host (os error 113)";
         assert_eq!(short_failure(long), "no route to host");
         assert_eq!(short_failure("Timed out (5s)"), "timed out");
-        assert_eq!(
-            short_failure("Connect error: x: tcp connect error: deadline has elapsed"),
-            "timed out"
-        );
         assert_eq!(short_failure("weird: thing happened"), "thing happened");
+        assert_eq!(classify_error(long), Outcome::Unavailable);
+        assert_eq!(classify_error("operation timed out"), Outcome::Dropped);
     }
 
     #[test]
-    fn rewrites_github_blob_links_to_raw_files() {
-        assert_eq!(
-            to_raw_list_url("https://github.com/TheSpeedX/PROXY-List/blob/master/http.txt"),
-            "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"
+    fn proven_fast_proxies_go_first_and_busy_ones_are_shared_last() {
+        let mut p = pool(&["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"]);
+        let (a, b, c) = (
+            "http://10.0.0.1:80",
+            "http://10.0.0.2:80",
+            "http://10.0.0.3:80",
         );
-        assert_eq!(
-            to_raw_list_url(" https://github.com/o/r/raw/main/lists/socks5.txt "),
-            "https://raw.githubusercontent.com/o/r/main/lists/socks5.txt"
-        );
-        let raw = "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt";
-        assert_eq!(to_raw_list_url(raw), raw);
-        assert_eq!(
-            to_raw_list_url("https://github.com/TheSpeedX/PROXY-List"),
-            "https://github.com/TheSpeedX/PROXY-List"
-        );
+        assert_eq!(p.acquire(None).as_deref(), Some(a));
+        p.release(a, Outcome::Dropped);
+        p.report(c, GOOD);
+        p.release(c, Outcome::Cancelled);
+        assert_eq!(p.acquire(None).as_deref(), Some(c));
+        assert_eq!(p.acquire(None).as_deref(), Some(b));
+        // a cools down, b is busy and unproven, so the proven one is shared.
+        assert_eq!(p.acquire(None).as_deref(), Some(c));
+        assert_eq!(p.get(c).unwrap().active, 2);
+        assert_eq!(p.acquire(Some(c)), None);
+        assert!(p.get(c).unwrap().stats.stars(now()).unwrap() >= 4);
     }
 
     #[test]
-    fn parses_megabasterd_auth_and_bare_remote_urls() {
-        assert_eq!(
-            normalize_proxy_url("192.168.1.5:8080"),
-            Some("http://192.168.1.5:8080".into())
-        );
-        assert_eq!(
-            normalize_proxy_url("192.168.1.5:8080:alice:s3cr3t"),
-            Some("http://alice:s3cr3t@192.168.1.5:8080".into())
-        );
-        assert_eq!(
-            normalize_proxy_url("socks5://127.0.0.1:1080"),
-            Some("socks5h://127.0.0.1:1080".into())
-        );
-        assert_eq!(
-            normalize_proxy_url(
-                "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt"
-            ),
-            None
-        );
+    fn waits_double_and_credentials_suspend_after_two_refusals() {
+        let mut s = ProxyStats::default();
+        s.record(Outcome::Dropped, 100, 300);
+        assert_eq!(s.blocked_until, 130);
+        // A second failure of the same incident changes nothing.
+        s.record(Outcome::Dropped, 101, 300);
+        assert_eq!(s.blocked_until, 130);
+        s.record(Outcome::Dropped, 130, 300);
+        assert_eq!(s.blocked_until, 190);
+        s.record(Outcome::Unavailable, 200, 300);
+        assert_eq!(s.blocked_until, 500);
+
+        let mut s = ProxyStats::default();
+        s.record(Outcome::CredentialsRejected, 0, 300);
+        assert_eq!(s.blocked_until, 300);
+        s.record(Outcome::CredentialsRejected, 300, 300);
+        assert_eq!((s.block, s.blocked_until), (Block::Credentials, FOREVER));
     }
 
     #[test]
-    fn rotates_and_skips_509_cooldown() {
-        let cfg = SmartProxyConfig {
-            enabled: true,
-            force_smart_proxy: false,
-            auto_rotate_on_509: true,
-            timeout_seconds: 5,
-            ban_time_seconds: 120,
-            refresh_interval_minutes: 0,
-            remote_list_url: String::new(),
-            remote_sources: Vec::new(),
-            manual_proxies: vec!["127.0.0.1:8080".into(), "socks5://127.0.0.1:1080".into()],
+    fn failed_tests_block_until_a_test_passes() {
+        let mut p = pool(&["10.0.0.1:80"]);
+        let url = "http://10.0.0.1:80";
+        p.finish_test(url, Err((Outcome::Dropped, "timed out".into())));
+        assert_eq!(p.acquire(None), None);
+        assert_eq!(p.next_ready(), None);
+        p.reset_ranking();
+        assert_eq!(p.blocked_count(), 1);
+        p.finish_test(url, Ok(80));
+        assert_eq!(p.acquire(None).as_deref(), Some(url));
+        assert_eq!(p.export(true), "http://10.0.0.1:80\n");
+    }
+
+    #[test]
+    fn results_and_blocks_survive_list_changes_and_restarts() {
+        let source = crate::config::RemoteProxySource {
+            url: "https://example.org/l.txt".into(),
+            protocol: ProxyProtocolHint::Auto,
+            last_loaded_count: 0,
         };
-        let mut pool = SmartProxyPool::from_config(&cfg);
-        assert_eq!(pool.available_count(), 2);
-
-        let first = pool.next_available().unwrap();
-        assert_eq!(first, "http://127.0.0.1:8080");
-        pool.mark_509(&first);
-        assert_eq!(pool.available_count(), 1);
-
-        let second = pool.next_available().unwrap();
-        assert_eq!(second, "socks5h://127.0.0.1:1080");
-        pool.mark_509(&second);
-        assert!(pool.next_available().is_none());
-
-        pool.reset_all_health();
-        assert_eq!(pool.available_count(), 2);
-    }
-
-    #[tokio::test]
-    #[ignore = "Live network verification against GitHub raw proxy list"]
-    async fn fetches_real_github_socks5_list() {
-        let url = "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt";
-        let (list, scheme) = fetch_remote_proxy_list_with_hint(url, ProxyProtocolHint::Auto)
-            .await
-            .expect("should fetch socks5.txt");
-        assert_eq!(scheme, "socks5h");
-        assert!(
-            list.len() > 100,
-            "expected >100 proxies, got {}",
-            list.len()
+        let mut p = pool(&["user:pw@10.0.0.1:80"]);
+        p.cfg.remote_sources.push(source.clone());
+        p.set_list(
+            &source.url,
+            vec!["http://10.0.0.1:80".into(), "http://10.0.0.2:80".into()],
         );
-        assert!(list.iter().all(|p| p.starts_with("socks5h://")));
-        println!(
-            "Fetched {} verified-format {} proxies from GitHub.",
-            list.len(),
-            scheme
+        p.rebuild();
+        assert_eq!(
+            p.entries.len(),
+            2,
+            "the manual entry wins over the same address"
         );
-    }
-
-    /// Fetches a real list with protocol auto-detection, probes every entry against MEGA,
-    /// and checks that rotation hands out a verified proxy with the expected scheme.
-    async fn live_list_reaches_mega(url: &str, expected_scheme: &str) {
-        let (list, scheme) = fetch_remote_proxy_list_with_hint(url, ProxyProtocolHint::Auto)
-            .await
-            .unwrap_or_else(|e| panic!("fetch {url}: {e}"));
-        assert_eq!(scheme, expected_scheme, "auto-detected scheme for {url}");
-        let cfg = SmartProxyConfig {
-            enabled: true,
-            timeout_seconds: 6,
-            ..Default::default()
-        };
-        let mut pool = SmartProxyPool::from_config(&cfg);
-        pool.replace_proxies(list.iter().map(String::as_str), scheme);
-        let total = pool.entries.len();
-        let pool = Arc::new(RwLock::new(pool));
-
-        let started = Instant::now();
-        batch_test_proxies(Arc::clone(&pool)).await;
-        let mut pool = pool.write().unwrap();
-        let working = pool.verified_working_count();
-        println!(
-            "[{expected_scheme}] {working} of {total} proxies reached MEGA in {:.0}s",
-            started.elapsed().as_secs_f32()
+        p.finish_test(
+            "http://10.0.0.2:80",
+            Err((Outcome::Unavailable, "refused".into())),
         );
-        assert!(working > 0, "no proxy from {url} reached MEGA");
-        let fastest_ms = pool.entries[0].latency_ms;
-        let first = pool.next_available().expect("a verified proxy");
-        assert!(
-            first.starts_with(&format!("{expected_scheme}://")),
-            "{first}"
-        );
-        println!("[{expected_scheme}] fastest: {first} ({fastest_ms:?} ms)");
-    }
+        p.set_list(&source.url, vec!["http://10.0.0.3:80".into()]);
+        p.rebuild();
+        assert!(p.get("http://10.0.0.2:80").unwrap().stats.is_blocked(now()));
 
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "Live network: probes TheSpeedX socks5.txt against MEGA"]
-    async fn live_socks5_list_reaches_mega() {
-        live_list_reaches_mega(
-            "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt",
-            "socks5h",
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "Live network: probes TheSpeedX socks4.txt against MEGA"]
-    async fn live_socks4_list_reaches_mega() {
-        live_list_reaches_mega(
-            "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks4.txt",
-            "socks4",
-        )
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "Live network: probes TheSpeedX http.txt against MEGA"]
-    async fn live_http_list_reaches_mega() {
-        live_list_reaches_mega(
-            "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt",
-            "http",
-        )
-        .await;
+        let saved = serde_json::to_vec(&p.take_changes().unwrap()).unwrap();
+        let p2 = SmartProxyPool::new(&p.cfg, serde_json::from_slice(&saved).unwrap());
+        assert_eq!(p2.entries.len(), 3);
+        assert_eq!(p2.blocked_count(), 1);
+        assert!(!p2.export(false).contains("pw"));
     }
 }

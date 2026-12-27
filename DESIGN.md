@@ -49,7 +49,7 @@ Active palette is capped at 2 neutral tonal families + 1 user-customizable accen
 
 ## Layout and Hierarchy (R-05, R-11, R-12, R-14)
 
-- **Unified Sidebar (RayBurst-inspired):** Fixed-width sidebar on the left containing the MegaRiver mark, primary task filters (Active, Completed, All, Uploads, Streams), SmartProxy status shortcut, Settings, and a live aggregate throughput footer.
+- **Unified Sidebar (RayBurst-inspired):** Fixed-width sidebar on the left containing the MegaRiver mark, transfer views (Active, Completed, All, Uploads, History), then the tools (Accounts, Streaming, SmartProxy, Tools, Settings), and a live throughput footer. All ten fit at the default window size; shorter windows scroll and hide the speed graph.
 - **Main Workspace:** Built around the primary decision a user makes in a download manager: add links, monitor active speed/progress, pause/resume/cancel, or inspect why a transfer stalled.
 - **Radius Scale (R-11):**
   - Window corners, cards and panels: `14px` (adjustable via UI customizer: Sharp `6px`, Standard `14px`, Soft `20px`). Window corners go square when maximized. When not maximized the app is inset by a 2px transparent ring: at fractional display scales KWin bleeds the window edge into a pixel column it does not repaint during moves, and an opaque edge leaves trails.
@@ -70,3 +70,7 @@ Active palette is capped at 2 neutral tonal families + 1 user-customizable accen
 - **Why flat tonal surfaces instead of heavy shadows or blur?** Download managers stay open for hours; calm contrast and crisp borders reduce visual fatigue and keep CPU/GPU usage minimal.
 - **Why custom vector icons in Rust?** Guarantees crisp rendering at any DPI, zero external asset bloat, and consistent stroke weight across every control.
 - **Why an inspector drawer instead of cramming columns into rows?** Keeps task rows scannable (name, progress, speed, primary action) while exposing slot counts, active proxy, file path, and stream URL on demand.
+- **Why an account list next to a file tree?** The question on that page is which account holds a file or has room for one, so both answers stay visible at once.
+- **Why always-visible scroll bars?** Several pages hold more than fits. A bar that only appears on hover hid that.
+- **Why confirm only some actions?** Anything that deletes, publishes or shares a session asks first and names what it affects. Emptying a whole account needs its address typed in.
+- **Why does every control change on hover?** It shows what can be clicked before clicking it. Fills shift by a fixed step in the direction that keeps their text at 4.5:1 or better, in both themes and all accents. A test hovers every control and fails if one stays the same.

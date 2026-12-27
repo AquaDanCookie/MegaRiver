@@ -1,402 +1,516 @@
-use crate::mega::ResolvedMegaFile;
+//! Dialogs shown over any page.
+
+use crate::config::AppConfig;
+use crate::mega::links::extract_links;
+use crate::services::{Core, DownloadRequest};
 use crate::ui::folder_picker::{self, FolderPicker, PickerOutcome};
 use crate::ui::theme::ThemeTokens;
+use crate::ui::upload::UploadDialog;
+use crate::ui::widgets::{
+    checkbox, count, filled_danger, form_row, muted, named, path_row, primary_button, problem,
+};
 use crate::ui::FieldExt;
 use egui::{CornerRadius, RichText};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveDialog {
     #[default]
     None,
     AddDownload,
     AddUpload,
-    AddStream,
     FolderPicker,
-    ConfirmCancelAll,
+}
+
+type ConfirmAction = Box<dyn FnOnce(&Arc<Core>) + Send>;
+
+/// Question with a single action. Shown above everything else.
+pub struct Confirm {
+    pub title: String,
+    pub body: String,
+    pub button: String,
+    pub danger: bool,
+    /// Text the user must type before the action unlocks.
+    pub phrase: Option<String>,
+    typed: String,
+    action: ConfirmAction,
+}
+
+impl Confirm {
+    pub fn new(
+        title: impl Into<String>,
+        body: impl Into<String>,
+        button: impl Into<String>,
+        action: impl FnOnce(&Arc<Core>) + Send + 'static,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            button: button.into(),
+            danger: true,
+            phrase: None,
+            typed: String::new(),
+            action: Box::new(action),
+        }
+    }
+
+    pub fn harmless(mut self) -> Self {
+        self.danger = false;
+        self
+    }
+
+    pub fn typed(mut self, phrase: &str) -> Self {
+        self.phrase = Some(phrase.into());
+        self
+    }
 }
 
 #[derive(Default)]
-pub struct DialogState {
+struct CodePrompt {
+    email: String,
+    code: String,
+    refused: bool,
+}
+
+#[derive(Default)]
+pub struct Dialogs {
     pub active: ActiveDialog,
-    pub links_input: String,
-    pub megacrypter_password: String,
-    pub download_dir: PathBuf,
-    pub upload_file_path: String,
-    pub stream_link_input: String,
-    pub validation_error: Option<String>,
-    pub folder_picker: FolderPicker,
-    /// Number of unfinished transfers the Cancel All confirmation will remove.
-    pub cancel_all_count: usize,
+    pub links: String,
+    pub request: DownloadRequest,
+    dir_text: String,
+    note: Option<String>,
+    error: Option<String>,
+    pub picker: FolderPicker,
+    picker_request: DownloadRequest,
+    pub upload: UploadDialog,
+    pub confirm: Option<Confirm>,
+    codes: Vec<CodePrompt>,
+    focus: bool,
+    focus_password: bool,
 }
 
-pub enum DialogSubmit {
-    Downloads {
-        links: String,
-        password: Option<String>,
-        dir: PathBuf,
-    },
-    ImportDlc(PathBuf),
-    FolderSelection {
-        files: Vec<ResolvedMegaFile>,
-        dir: PathBuf,
-    },
-    Upload {
-        file_path: PathBuf,
-    },
-    Stream {
-        link: String,
-    },
-    CancelAll,
-}
-
-pub fn show_dialogs(
-    ctx: &egui::Context,
-    state: &mut DialogState,
-    tokens: &ThemeTokens,
-) -> Option<DialogSubmit> {
-    if state.active == ActiveDialog::None {
-        return None;
+impl Dialogs {
+    /// Opens the download editor, adding `links` to an unfinished draft.
+    pub fn open_download(&mut self, core: &Core, links: &str, note: Option<String>) {
+        if self.active != ActiveDialog::AddDownload {
+            let password = self.request.password.take();
+            self.request = core.default_request();
+            self.request.password = password;
+            self.dir_text = self.request.dir.display().to_string();
+            self.active = ActiveDialog::AddDownload;
+            self.focus = true;
+        }
+        for line in links.lines().filter(|l| !l.trim().is_empty()) {
+            if !self.links.contains(line) {
+                if !self.links.is_empty() && !self.links.ends_with('\n') {
+                    self.links.push('\n');
+                }
+                self.links.push_str(line);
+            }
+        }
+        self.note = note;
+        self.error = None;
     }
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.active = ActiveDialog::None;
-        state.validation_error = None;
-        state.folder_picker = FolderPicker::default();
-        return None;
+    /// Opens the download editor again for links that need a MegaCrypter password.
+    pub fn ask_password(&mut self, core: &Core, links: &str, wrong: bool, req: DownloadRequest) {
+        let note = if wrong {
+            "Wrong MegaCrypter password. Try again."
+        } else {
+            "Enter the MegaCrypter password for this."
+        };
+        self.open_download(core, links, Some(note.into()));
+        self.dir_text = req.dir.display().to_string();
+        self.request = DownloadRequest {
+            password: None,
+            ..req
+        };
+        self.focus = false;
+        self.focus_password = true;
     }
 
-    let mut submit = None;
+    pub fn open_upload(&mut self, cfg: &AppConfig) {
+        if self.active != ActiveDialog::AddUpload {
+            self.upload.prepare(cfg);
+            self.active = ActiveDialog::AddUpload;
+        }
+    }
 
-    match state.active {
-        ActiveDialog::None => {}
-        ActiveDialog::AddDownload => {
-            let mut open = true;
-            egui::Window::new("Add MEGA / MegaCrypter Download")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(540.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Paste MEGA file/folder links or MegaCrypter links (one per line):",
-                        )
-                        .size(13.0)
-                        .color(tokens.text_secondary),
-                    );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut state.links_input)
-                            .field()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(5)
-                            .hint_text("Paste MEGA or MegaCrypter links, one per line"),
-                    );
+    pub fn open_picker(&mut self, picker: FolderPicker, request: DownloadRequest) {
+        self.picker = picker;
+        self.picker_request = request;
+        self.active = ActiveDialog::FolderPicker;
+    }
 
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("MegaCrypter password (optional):")
-                                .size(12.5)
-                                .color(tokens.text_secondary),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.megacrypter_password)
-                                .field()
-                                .desired_width(220.0)
-                                .password(true)
-                                .hint_text("Leave blank if none"),
-                        );
-                    });
+    /// Whether `error` only repeats what an open code prompt asks for.
+    pub fn asks_code_for(&self, error: &str) -> bool {
+        let needed = crate::services::accounts::OpenError::CodeRequired;
+        let mut open = self.codes.iter();
+        open.any(|c| error == format!("{}: {needed}", c.email))
+    }
 
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Save to:")
-                                .size(13.0)
-                                .color(tokens.text_secondary),
-                        );
-                        let mut dir_str = state.download_dir.display().to_string();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut dir_str)
-                                    .field()
-                                    .desired_width(330.0),
-                            )
-                            .changed()
-                        {
-                            state.download_dir = PathBuf::from(dir_str);
-                        }
-                        if ui.button("Browse").clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                state.download_dir = folder;
-                            }
-                        }
-                    });
+    #[cfg(test)]
+    pub fn is_asking_code(&self) -> bool {
+        !self.codes.is_empty()
+    }
 
-                    if let Some(ref err) = state.validation_error {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(err).size(12.5).color(tokens.danger));
+    pub fn ask_code(&mut self, email: String, refused: bool) {
+        if self.codes.iter().all(|c| c.email != email) {
+            self.codes.push(CodePrompt {
+                email,
+                code: String::new(),
+                refused,
+            });
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.active != ActiveDialog::None || self.confirm.is_some() || !self.codes.is_empty()
+    }
+
+    fn close(&mut self) {
+        self.active = ActiveDialog::None;
+        self.error = None;
+        self.note = None;
+        self.picker = FolderPicker::default();
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, core: &Arc<Core>, tokens: &ThemeTokens) {
+        if self.confirm.is_some() {
+            self.show_confirm(ctx, core, tokens);
+        } else if !self.codes.is_empty() {
+            self.show_code(ctx, core, tokens);
+        } else if self.active != ActiveDialog::None
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| !m.any_popup_open())
+        {
+            self.close();
+            return;
+        }
+        match self.active {
+            ActiveDialog::None => {}
+            ActiveDialog::AddDownload => self.show_download(ctx, core, tokens),
+            ActiveDialog::AddUpload => {
+                if self.upload.show(ctx, core, tokens) {
+                    self.close();
+                }
+            }
+            ActiveDialog::FolderPicker => {
+                let outcome = folder_picker::show_window(
+                    ctx,
+                    &mut self.picker,
+                    &mut self.picker_request.smart_proxy,
+                    tokens,
+                );
+                match outcome {
+                    Some(PickerOutcome::Download(files, dir)) => {
+                        self.picker_request.dir = dir;
+                        core.queue_files(files, &self.picker_request);
+                        self.close();
                     }
-
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Import .DLC").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("DLC Container", &["dlc"])
-                                .pick_file()
-                            {
-                                submit = Some(DialogSubmit::ImportDlc(path));
-                            }
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let start_btn = egui::Button::new(
-                                RichText::new("Start Download").color(tokens.accent_fg),
-                            )
-                            .fill(tokens.accent)
-                            .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-
-                            if ui.add(start_btn).clicked() {
-                                if state.links_input.trim().is_empty() {
-                                    state.validation_error =
-                                        Some("Paste at least one MEGA or MegaCrypter link.".into());
-                                } else {
-                                    let pw = if state.megacrypter_password.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(state.megacrypter_password.clone())
-                                    };
-                                    submit = Some(DialogSubmit::Downloads {
-                                        links: state.links_input.clone(),
-                                        password: pw,
-                                        dir: state.download_dir.clone(),
-                                    });
-                                    state.links_input.clear();
-                                    state.megacrypter_password.clear();
-                                    state.validation_error = None;
-                                    state.active = ActiveDialog::None;
-                                }
-                            }
-                            if ui.button("Cancel").clicked() {
-                                state.validation_error = None;
-                                state.active = ActiveDialog::None;
-                            }
-                        });
-                    });
-                });
-            if !open {
-                state.active = ActiveDialog::None;
-                state.validation_error = None;
-            }
-        }
-        ActiveDialog::FolderPicker => {
-            match folder_picker::show_window(ctx, &mut state.folder_picker, tokens) {
-                Some(PickerOutcome::Download(files, dir)) => {
-                    submit = Some(DialogSubmit::FolderSelection { files, dir });
-                    state.folder_picker = FolderPicker::default();
-                    state.active = ActiveDialog::None;
-                }
-                Some(PickerOutcome::Cancel) => {
-                    state.folder_picker = FolderPicker::default();
-                    state.active = ActiveDialog::None;
-                }
-                None => {}
-            }
-        }
-        ActiveDialog::ConfirmCancelAll => {
-            let n = state.cancel_all_count;
-            let modal = egui::Modal::new(egui::Id::new("confirm_cancel_all"))
-                .frame(
-                    egui::Frame::NONE
-                        .fill(tokens.surface)
-                        .stroke(egui::Stroke::new(1.0_f32, tokens.border))
-                        .corner_radius(CornerRadius::same(tokens.card_radius as u8))
-                        .inner_margin(egui::Margin::same(20)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(380.0);
-                    let mut choice = None;
-                    let noun = if n == 1 { "transfer" } else { "transfers" };
-                    ui.label(
-                        RichText::new(format!("Cancel all {n} {noun}?"))
-                            .size(16.0)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Every queued, running and paused transfer stops and is removed \
-                             from the list. Partly downloaded files are deleted. Finished \
-                             downloads are kept.",
-                        )
-                        .size(13.0)
-                        .color(tokens.text_secondary),
-                    );
-                    ui.add_space(16.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dark = egui::Color32::from_rgb(20, 20, 22);
-                        let fg = if crate::ui::theme::contrast_ratio(
-                            egui::Color32::WHITE,
-                            tokens.danger,
-                        ) >= crate::ui::theme::contrast_ratio(dark, tokens.danger)
-                        {
-                            egui::Color32::WHITE
-                        } else {
-                            dark
+                    Some(PickerOutcome::Reload(link)) => {
+                        let req = DownloadRequest {
+                            dir: self.picker.dest_dir.clone(),
+                            ..self.picker_request.clone()
                         };
-                        let confirm = egui::Button::new(
-                            RichText::new(format!("Cancel {n} {noun}")).color(fg),
-                        )
-                        .fill(tokens.danger)
-                        .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-                        if ui.add(confirm).clicked() {
-                            choice = Some(true);
-                        }
-                        if ui.button("Keep Them").clicked() {
-                            choice = Some(false);
-                        }
-                    });
-                    choice
-                });
-            let choice = modal.inner.or(modal.should_close().then_some(false));
-            if let Some(confirmed) = choice {
-                state.active = ActiveDialog::None;
-                if confirmed {
-                    submit = Some(DialogSubmit::CancelAll);
+                        core.spawn(Arc::clone(core).reload_folder(link, req));
+                        self.close();
+                    }
+                    Some(PickerOutcome::Cancel) => self.close(),
+                    None => {}
                 }
-            }
-        }
-        ActiveDialog::AddUpload => {
-            let mut open = true;
-            egui::Window::new("Upload File to MEGA")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(480.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Select a local file to encrypt client-side and upload to your configured MEGA account.")
-                            .size(13.0)
-                            .color(tokens.text_secondary),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.upload_file_path).field()
-                                .desired_width(340.0)
-                                .hint_text("/path/to/file"),
-                        );
-                        if ui.button("Browse").clicked() {
-                            if let Some(file) = rfd::FileDialog::new().pick_file() {
-                                state.upload_file_path = file.display().to_string();
-                            }
-                        }
-                    });
-
-                    if let Some(ref err) = state.validation_error {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(err).size(12.5).color(tokens.danger));
-                    }
-
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let upload_btn = egui::Button::new(
-                                RichText::new("Queue Upload").color(tokens.accent_fg),
-                            )
-                            .fill(tokens.accent)
-                            .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-
-                            if ui.add(upload_btn).clicked() {
-                                let p = PathBuf::from(state.upload_file_path.trim());
-                                if state.upload_file_path.trim().is_empty() || !p.exists() {
-                                    state.validation_error =
-                                        Some("Select an existing local file first.".into());
-                                } else {
-                                    submit = Some(DialogSubmit::Upload { file_path: p });
-                                    state.upload_file_path.clear();
-                                    state.validation_error = None;
-                                    state.active = ActiveDialog::None;
-                                }
-                            }
-                            if ui.button("Cancel").clicked() {
-                                state.validation_error = None;
-                                state.active = ActiveDialog::None;
-                            }
-                        });
-                    });
-                });
-            if !open {
-                state.active = ActiveDialog::None;
-                state.validation_error = None;
-            }
-        }
-        ActiveDialog::AddStream => {
-            let mut open = true;
-            egui::Window::new("Stream MEGA Media")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(480.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Paste a MEGA file link to expose a local HTTP Range stream for VLC, mpv, or your browser.")
-                            .size(13.0)
-                            .color(tokens.text_secondary),
-                    );
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.stream_link_input).field()
-                            .desired_width(f32::INFINITY)
-                            .hint_text("https://mega.nz/file/..."),
-                    );
-
-                    if let Some(ref err) = state.validation_error {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(err).size(12.5).color(tokens.danger));
-                    }
-
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let stream_btn = egui::Button::new(
-                                RichText::new("Start Stream").color(tokens.accent_fg),
-                            )
-                            .fill(tokens.accent)
-                            .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-
-                            if ui.add(stream_btn).clicked() {
-                                if state.stream_link_input.trim().is_empty() {
-                                    state.validation_error =
-                                        Some("Paste a valid MEGA file link first.".into());
-                                } else {
-                                    submit = Some(DialogSubmit::Stream {
-                                        link: state.stream_link_input.trim().to_string(),
-                                    });
-                                    state.stream_link_input.clear();
-                                    state.validation_error = None;
-                                    state.active = ActiveDialog::None;
-                                }
-                            }
-                            if ui.button("Cancel").clicked() {
-                                state.validation_error = None;
-                                state.active = ActiveDialog::None;
-                            }
-                        });
-                    });
-                });
-            if !open {
-                state.active = ActiveDialog::None;
-                state.validation_error = None;
             }
         }
     }
 
-    submit
+    fn show_download(&mut self, ctx: &egui::Context, core: &Arc<Core>, tokens: &ThemeTokens) {
+        let mut open = true;
+        let mut done = false;
+        let cfg = core.cfg();
+        let screen = ctx.screen_rect();
+        let short = ctx.screen_rect().height() < 600.0;
+        egui::Window::new("New Download")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .max_height(screen.height() - 60.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen.center())
+            .show(ctx, |ui| {
+                muted(
+                    ui,
+                    tokens,
+                    "Paste any text with MEGA or MegaCrypter links in it. Folder links, \
+                     encoded links and dlc:// entries work too.",
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("link_draft")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        let field = ui.add(
+                            egui::TextEdit::multiline(&mut self.links)
+                                .field()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(if short { 4 } else { 7 })
+                                .hint_text("https://mega.nz/file/..."),
+                        );
+                        if std::mem::take(&mut self.focus) {
+                            field.request_focus();
+                        }
+                    });
+                if let Some(note) = &self.note {
+                    ui.label(RichText::new(note).size(12.5).color(tokens.warning));
+                }
+                form_row(ui, tokens, "Save to", |ui| {
+                    if path_row(ui, &mut self.dir_text, "Download folder", true) {
+                        self.request.dir = PathBuf::from(self.dir_text.trim());
+                    }
+                });
+                form_row(ui, tokens, "Download with", |ui| {
+                    let current = self.request.account.clone();
+                    let combo = egui::ComboBox::from_id_salt("download_account")
+                        .selected_text(current.as_deref().unwrap_or("No account (anonymous)"))
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            let slot = &mut self.request.account;
+                            ui.selectable_value(slot, None, "No account (anonymous)");
+                            for email in core.accounts.emails() {
+                                ui.selectable_value(slot, Some(email.clone()), email);
+                            }
+                        });
+                    named(combo.response, "Download with");
+                });
+                form_row(ui, tokens, "MegaCrypter password", |ui| {
+                    let mut password = self.request.password.take().unwrap_or_default();
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut password)
+                            .field()
+                            .password(true)
+                            .desired_width(260.0)
+                            .hint_text("Only for protected links"),
+                    );
+                    if std::mem::take(&mut self.focus_password) {
+                        field.request_focus();
+                    }
+                    self.request.password = Some(password).filter(|p| !p.is_empty());
+                });
+                ui.add_enabled_ui(cfg.smart_proxy.enabled, |ui| {
+                    checkbox(
+                        ui,
+                        tokens,
+                        &mut self.request.smart_proxy,
+                        "Use SmartProxy when MEGA's quota runs out",
+                    )
+                    .on_disabled_hover_text("Turn SmartProxy on first, on its own page");
+                });
+                checkbox(
+                    ui,
+                    tokens,
+                    &mut self.request.whole_folders,
+                    "Add whole folders without choosing files",
+                );
+                if cfg.downloads.freeze {
+                    muted(
+                        ui,
+                        tokens,
+                        "New downloads are frozen: they wait on hold until you start them.",
+                    );
+                }
+                if let Some(e) = &self.error {
+                    problem(ui, tokens, e);
+                }
+                ui.add_space(4.0);
+                let found = extract_links(&self.links).len()
+                    + crate::mega::containers::inline_dlc(&self.links).len();
+                ui.horizontal(|ui| {
+                    if ui.button("Open DLC File").clicked() {
+                        if let Some(path) =
+                            crate::ui::outside::pick_file(Some(("Link containers", &["dlc"])), None)
+                        {
+                            core.spawn(Arc::clone(core).import_dlc(path));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = match found {
+                            0 => "Add Links".to_string(),
+                            n => format!("Add {}", count(n, "Link")),
+                        };
+                        if ui.add(primary_button(tokens, label)).clicked() {
+                            if found == 0 {
+                                self.error = Some("There are no links in this text yet".into());
+                            } else if self.request.dir.as_os_str().is_empty() {
+                                self.error = Some("Choose a download folder".into());
+                            } else {
+                                let text = std::mem::take(&mut self.links);
+                                core.spawn(Arc::clone(core).add_links(text, self.request.clone()));
+                                self.request.password = None;
+                                done = true;
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+                if !crate::mega::containers::inline_dlc(&self.links).is_empty() {
+                    muted(ui, tokens, DLC_NOTE);
+                }
+            });
+        if done || !open {
+            self.close();
+        }
+    }
+
+    fn show_confirm(&mut self, ctx: &egui::Context, core: &Arc<Core>, tokens: &ThemeTokens) {
+        let Some(c) = &mut self.confirm else { return };
+        let mut choice = None;
+        let modal = modal(ctx, tokens, "confirm", |ui| {
+            dialog_title(ui, tokens, &c.title);
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&c.body)
+                            .size(13.0)
+                            .color(tokens.text_secondary),
+                    );
+                });
+            let mut ready = true;
+            if let Some(phrase) = &c.phrase {
+                ui.add_space(8.0);
+                muted(ui, tokens, format!("Type {phrase} to continue"));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut c.typed)
+                        .field()
+                        .desired_width(220.0),
+                );
+                crate::ui::widgets::focus_first(ui, &field);
+                ready = c.typed.trim() == phrase;
+            }
+            ui.add_space(12.0);
+            crate::ui::widgets::button_row(ui, |ui| {
+                let button = if c.danger {
+                    filled_danger(tokens, &c.button)
+                } else {
+                    primary_button(tokens, &c.button)
+                };
+                if ui.add_enabled(ready, button).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            choice = choice.or(Some(false));
+        }
+        if let Some(confirmed) = choice {
+            let c = self.confirm.take().expect("checked above");
+            if confirmed {
+                (c.action)(core);
+            }
+        }
+    }
+
+    fn show_code(&mut self, ctx: &egui::Context, core: &Arc<Core>, tokens: &ThemeTokens) {
+        let Some(p) = self.codes.first_mut() else {
+            return;
+        };
+        let mut choice = None;
+        let modal = modal(ctx, tokens, "two_factor", |ui| {
+            dialog_title(ui, tokens, "Two-Factor Code");
+            ui.label(
+                RichText::new(format!(
+                    "Enter the current code from the authenticator app for {}.",
+                    p.email
+                ))
+                .size(13.0)
+                .color(tokens.text_secondary),
+            );
+            if p.refused {
+                problem(
+                    ui,
+                    tokens,
+                    "MEGA did not accept that code. Enter the newest one.",
+                );
+            }
+            ui.add_space(8.0);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut p.code)
+                    .field()
+                    .desired_width(160.0)
+                    .hint_text("6 digits"),
+            );
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            let valid =
+                p.code.trim().len() == 6 && p.code.trim().bytes().all(|b| b.is_ascii_digit());
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(12.0);
+            crate::ui::widgets::button_row(ui, |ui| {
+                let sign_in = ui.add_enabled(valid, primary_button(tokens, "Sign In"));
+                if sign_in.clicked() || (entered && valid) {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            choice = choice.or(Some(false));
+        }
+        if let Some(sign_in) = choice {
+            let p = self.codes.remove(0);
+            if sign_in {
+                let core2 = Arc::clone(core);
+                core.spawn(async move {
+                    let _job = core2.job("Signing in");
+                    match core2.open_account(&p.email, Some(p.code.trim())).await {
+                        Ok(_) => core2.toast(format!("Signed in to {}", p.email)),
+                        Err(crate::services::accounts::OpenError::CodeRequired) => {
+                            core2.emit(crate::services::UiEvent::AskCode(p.email, true));
+                        }
+                        Err(e) => core2.fail(format!("{}: {e}", p.email)),
+                    }
+                });
+            }
+        }
+    }
+}
+
+const DLC_NOTE: &str = "Opening a DLC sends only its key identifier to JDownloader's key service.";
+
+pub fn modal<R>(
+    ctx: &egui::Context,
+    tokens: &ThemeTokens,
+    id: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    egui::Modal::new(egui::Id::new(("modal", id)))
+        .frame(
+            egui::Frame::NONE
+                .fill(tokens.surface)
+                .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                .corner_radius(CornerRadius::same(tokens.card_radius as u8))
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(420.0_f32.min(ctx.screen_rect().width() - 80.0));
+            add(ui)
+        })
+}
+
+pub fn dialog_title(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(16.0)
+            .strong()
+            .color(tokens.text_primary),
+    );
+    ui.add_space(6.0);
 }

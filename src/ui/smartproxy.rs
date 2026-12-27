@@ -1,462 +1,718 @@
-use crate::config::AppConfig;
-use crate::proxy::{infer_scheme_from_url, short_failure, ProxyHealth, SmartProxyPool};
+//! SmartProxy: the proxy list, its tests and how downloads use it.
+
+use crate::config::{AppConfig, ProxyProtocolHint, RemoteProxySource};
+use crate::proxy::{
+    display_url, normalize_proxy_url_with_scheme, parse_list_line, short_failure, Block,
+    ProxyEntry, SmartProxyPool, FOREVER,
+};
+use crate::services::quota::now;
+use crate::transfer::format_speed;
+use crate::ui::dialogs::{Confirm, Dialogs};
 use crate::ui::theme::ThemeTokens;
-use crate::ui::widgets::checkbox;
+use crate::ui::widgets::{
+    card, cell, checkbox, count, date_time, fold, form_row, muted, named, page_title,
+    primary_button, problem, remaining, section_title,
+};
 use crate::ui::FieldExt;
-use egui::{CornerRadius, Margin, RichText, Stroke};
-use std::path::PathBuf;
+use egui::{Align, RichText, Sense, Vec2};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyFilter {
     #[default]
     All,
     Working,
-    Ready,
-    Failed,
+    Untested,
+    Blocked,
 }
 
 #[derive(Default)]
 pub struct SmartProxyUiState {
-    pub pool_filter: ProxyFilter,
-    pub pool_search: String,
+    pub filter: ProxyFilter,
+    pub search: String,
+    /// Proxy lines being edited, loaded from the settings when the page opens.
+    pub proxies: String,
+    /// List address and protocol per row.
+    pub lists: Vec<(String, ProxyProtocolHint)>,
+    loaded: bool,
+    error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub enum SmartProxyAction {
-    FetchAllRemoteSources,
-    ApplyManualList,
-    ImportFile(PathBuf),
-    TestAllProxies,
-    StopTesting,
+    /// Settings changed; the list may need rebuilding.
+    Save {
+        rebuild: bool,
+        refresh: bool,
+    },
+    Refresh,
+    TestAll,
+    TestOne(String),
+    StopTest,
+    Unblock(String),
+    UnblockAll,
+    Remove(HashSet<String>),
     RemoveFailed,
-    ResetHealth,
-    SaveConfig,
+    ResetRanking,
+    // The app opens these pickers itself: the page is drawn while the pool is locked.
+    Import,
+    /// Saves addresses, only the working ones when true.
+    Export(bool),
+}
+
+impl SmartProxyUiState {
+    pub fn load(&mut self, cfg: &AppConfig) {
+        self.proxies = cfg.smart_proxy.manual_proxies.join("\n");
+        self.lists = cfg
+            .smart_proxy
+            .remote_sources
+            .iter()
+            .map(|s| (s.url.clone(), s.protocol))
+            .collect();
+        self.loaded = true;
+        self.error = None;
+    }
+
+    /// Lets the user add a text file to the editor.
+    pub fn import_file(&mut self) {
+        let picked = crate::ui::outside::pick_file(Some(("Proxy list", &["txt", "list"])), None);
+        let Some(path) = picked else { return };
+        match crate::services::sources::read_text(&path) {
+            Ok(text) => {
+                if !self.proxies.is_empty() && !self.proxies.ends_with('\n') {
+                    self.proxies.push('\n');
+                }
+                self.proxies.push_str(&text);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Moves list links pasted among the proxies to the list rows, and several lines
+    /// pasted into one row to rows of their own.
+    fn tidy(&mut self) {
+        let mut found = Vec::new();
+        let keep: Vec<&str> = self
+            .proxies
+            .lines()
+            .filter(|l| match parse_list_line(l) {
+                Some(list) => {
+                    found.push(list);
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        self.proxies = keep.join("\n");
+        let mut rows: Vec<(String, ProxyProtocolHint)> = Vec::new();
+        for (text, hint) in self.lists.drain(..) {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                rows.push(match parse_list_line(line) {
+                    Some((url, ProxyProtocolHint::Auto)) => (url, hint),
+                    Some(typed) => typed,
+                    // Kept as typed so the mistake can be corrected.
+                    None => (line.to_string(), hint),
+                });
+            }
+        }
+        for new in found.into_iter().chain(std::mem::take(&mut rows)) {
+            if self.lists.iter().all(|(u, _)| *u != new.0) {
+                self.lists.push(new);
+            }
+        }
+    }
+
+    /// Writes the editor to the settings. Lines that are no proxy are reported, not lost.
+    fn apply(&mut self, cfg: &mut AppConfig) -> bool {
+        self.tidy();
+        if let Some((bad, _)) = self
+            .lists
+            .iter()
+            .find(|(u, _)| parse_list_line(u).is_none())
+        {
+            self.error = Some(format!("\"{bad}\" is not a link to a list"));
+            return false;
+        }
+        let mut good = Vec::new();
+        let mut bad = Vec::new();
+        for line in self.proxies.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if normalize_proxy_url_with_scheme(line, "http").is_some() {
+                good.push(line.to_string());
+            } else {
+                bad.push(line.to_string());
+            }
+        }
+        self.error = (!bad.is_empty()).then(|| {
+            let sample: Vec<&str> = bad.iter().take(3).map(String::as_str).collect();
+            format!(
+                "{} not understood and left in the box: {}",
+                count(bad.len(), "line"),
+                sample.join(", ")
+            )
+        });
+        let sp = &mut cfg.smart_proxy;
+        let first_use = sp.manual_proxies.is_empty() && sp.remote_sources.is_empty();
+        sp.manual_proxies = good;
+        sp.remote_sources = self
+            .lists
+            .iter()
+            .map(|(url, protocol)| RemoteProxySource {
+                url: url.clone(),
+                protocol: *protocol,
+                last_loaded_count: 0,
+            })
+            .collect();
+        // Adding the first proxies is a clear sign SmartProxy should be on.
+        if first_use && !(sp.manual_proxies.is_empty() && sp.remote_sources.is_empty()) {
+            sp.enabled = true;
+        }
+        true
+    }
 }
 
 pub fn show_smartproxy_view(
     ui: &mut egui::Ui,
     cfg: &mut AppConfig,
     pool: &SmartProxyPool,
-    manual_editor: &mut String,
-    ui_state: &mut SmartProxyUiState,
+    state: &mut SmartProxyUiState,
+    dialogs: &mut Dialogs,
     tokens: &ThemeTokens,
 ) -> Vec<SmartProxyAction> {
     let mut actions = Vec::new();
-
-    ui.label(
-        RichText::new("SmartProxy")
-            .size(20.0)
-            .strong()
-            .color(tokens.text_primary),
+    if !state.loaded {
+        state.load(cfg);
+    }
+    page_title(
+        ui,
+        tokens,
+        "SmartProxy",
+        "Continues downloads through other addresses when MEGA's free quota runs out.",
     );
-    ui.label(
-        RichText::new(
-            "Paste proxies or proxy list links to get around MEGA's download quota (HTTP 509).",
-        )
-        .size(13.0)
-        .color(tokens.text_secondary),
-    );
-    ui.add_space(14.0);
-
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // The one place proxies go in: each line is a proxy or a link to a proxy list.
-            section_card(ui, tokens, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Proxies")
-                            .size(14.5)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    if pool.refreshing {
-                        ui.spinner();
-                    }
-                });
-                ui.label(
-                    RichText::new(
-                        "One per line: a proxy (IP:Port, IP:Port:User:Pass, http://, socks4:// or \
-                         socks5://) or a link to a proxy list, such as a raw GitHub .txt file. \
-                         Lists are downloaded and tested against MEGA when you save. Their \
-                         protocol comes from the file name (socks5.txt, socks4.txt, http.txt).",
-                    )
-                    .size(12.5)
-                    .color(tokens.text_secondary),
-                );
-                ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::multiline(manual_editor)
-                        .field()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6),
-                );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let save = egui::Button::new(
-                        RichText::new("Save & Load Proxies").color(tokens.accent_fg),
-                    )
-                    .fill(tokens.accent)
-                    .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-                    if ui.add_enabled(!pool.refreshing, save).clicked() {
-                        actions.push(SmartProxyAction::ApplyManualList);
-                    }
-                    if ui.button("Import .txt File").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Proxy list", &["txt", "list"])
-                            .pick_file()
-                        {
-                            actions.push(SmartProxyAction::ImportFile(path));
-                        }
-                    }
-                    if !cfg.smart_proxy.remote_sources.is_empty()
-                        && ui
-                            .add_enabled(!pool.refreshing, egui::Button::new("Refresh Lists"))
-                            .clicked()
-                    {
-                        actions.push(SmartProxyAction::FetchAllRemoteSources);
-                    }
-                });
-
-                if !cfg.smart_proxy.remote_sources.is_empty() {
-                    ui.add_space(10.0);
-                    for src in &cfg.smart_proxy.remote_sources {
-                        let scheme = infer_scheme_from_url(&src.url, src.protocol);
-                        let file = src.url.rsplit('/').next().unwrap_or(&src.url);
-                        let count = if src.last_loaded_count > 0 {
-                            format!("{} proxies", src.last_loaded_count)
-                        } else {
-                            "not loaded yet".to_string()
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("[{scheme}]"))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(tokens.accent_text),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{file}: {count}"))
-                                        .size(12.5)
-                                        .color(tokens.text_secondary),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&src.url);
-                        });
-                    }
-                }
-
-                if let Some(ref status) = pool.last_refresh_status {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(status).size(12.5).color(tokens.success));
-                }
-                if let Some(ref err) = pool.last_refresh_error {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(err).size(12.5).color(tokens.danger));
-                }
+            card(ui, tokens, |ui| {
+                editor(ui, cfg, pool, state, &mut actions, tokens)
             });
-
-            ui.add_space(12.0);
-
-            // SmartProxy Behavior & Tuning
-            section_card(ui, tokens, |ui| {
-                ui.label(
-                    RichText::new("SmartProxy Behavior")
-                        .size(14.5)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(8.0);
-
-                if checkbox(ui, tokens, &mut cfg.smart_proxy.enabled, "Enable SmartProxy for downloads")
-                    .changed()
-                {
-                    actions.push(SmartProxyAction::SaveConfig);
-                }
-                if checkbox(ui, tokens,
-                        &mut cfg.smart_proxy.auto_rotate_on_509,
-                        "Auto-switch to next proxy when MEGA returns HTTP 509 quota exceeded",
-                    )
-                    .changed()
-                {
-                    actions.push(SmartProxyAction::SaveConfig);
-                }
-                if checkbox(ui, tokens,
-                        &mut cfg.smart_proxy.force_smart_proxy,
-                        "Force SmartProxy from byte 0 (do not use direct connection first)",
-                    )
-                    .changed()
-                {
-                    actions.push(SmartProxyAction::SaveConfig);
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Timeout (s):").size(13.0).color(tokens.text_secondary));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.smart_proxy.timeout_seconds)
-                                .range(1..=60)
-                                .speed(1),
-                        )
-                        .changed()
-                    {
-                        actions.push(SmartProxyAction::SaveConfig);
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Ban time (s):").size(13.0).color(tokens.text_secondary));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.smart_proxy.ban_time_seconds)
-                                .range(10..=7200)
-                                .speed(10),
-                        )
-                        .changed()
-                    {
-                        actions.push(SmartProxyAction::SaveConfig);
-                    }
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Auto-refresh lists (minutes, 0 = off):")
-                            .size(13.0)
-                            .color(tokens.text_secondary),
-                    );
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut cfg.smart_proxy.refresh_interval_minutes)
-                                .range(0..=1440)
-                                .speed(1),
-                        )
-                        .changed()
-                    {
-                        actions.push(SmartProxyAction::SaveConfig);
-                    }
-                });
-            });
-
-            ui.add_space(12.0);
-
-            // Virtualized Active Pool table (handles 10,000+ proxies at 60fps)
-            section_card(ui, tokens, |ui| {
-                let verified = pool.verified_working_count();
-                let failed = pool.failed_count();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Active Pool ({} available, {} verified, {} failed / {} total)",
-                            pool.available_count(),
-                            verified,
-                            failed,
-                            pool.entries.len()
-                        ))
-                        .size(14.0)
-                        .strong()
-                        .color(tokens.text_primary),
-                    );
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if pool.testing {
-                        if ui.button("Stop Testing").clicked() {
-                            actions.push(SmartProxyAction::StopTesting);
-                        }
-                        let done = pool.tested_count.load(Ordering::Relaxed);
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!(
-                                "Testing {done} / {} ({verified} working so far)",
-                                pool.test_total
-                            ))
-                            .size(12.5)
-                            .color(tokens.text_secondary),
-                        );
-                    } else {
-                        let test_btn = egui::Button::new(
-                            RichText::new("Test Proxies Against MEGA").color(tokens.accent_fg),
-                        )
-                        .fill(tokens.accent)
-                        .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-                        if ui
-                            .add_enabled(!pool.entries.is_empty(), test_btn)
-                            .clicked()
-                        {
-                            actions.push(SmartProxyAction::TestAllProxies);
-                        }
-                    }
-
-                    if ui.button("Remove Dead").clicked() {
-                        actions.push(SmartProxyAction::RemoveFailed);
-                    }
-                    if ui.button("Reset Cooldowns").clicked() {
-                        actions.push(SmartProxyAction::ResetHealth);
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (f, lbl) in [
-                        (ProxyFilter::All, "All"),
-                        (ProxyFilter::Working, "Verified Working"),
-                        (ProxyFilter::Ready, "Ready"),
-                        (ProxyFilter::Failed, "Failed"),
-                    ] {
-                        if ui.selectable_label(ui_state.pool_filter == f, lbl).clicked() {
-                            ui_state.pool_filter = f;
-                        }
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ui_state.pool_search).field()
-                            .desired_width(180.0)
-                            .hint_text("Filter IP or scheme..."),
-                    );
-                });
-
-                ui.add_space(8.0);
-
-                let q = ui_state.pool_search.trim().to_ascii_lowercase();
-                let filtered: Vec<&crate::proxy::ProxyEntry> = pool
-                    .entries
-                    .iter()
-                    .filter(|e| match ui_state.pool_filter {
-                        ProxyFilter::All => true,
-                        ProxyFilter::Working => {
-                            matches!(e.health, ProxyHealth::Ready | ProxyHealth::Active)
-                                && e.latency_ms.is_some()
-                        }
-                        ProxyFilter::Ready => {
-                            matches!(e.health, ProxyHealth::Ready | ProxyHealth::Active)
-                        }
-                        ProxyFilter::Failed => matches!(e.health, ProxyHealth::Failed(_)),
-                    })
-                    .filter(|e| q.is_empty() || e.url.to_ascii_lowercase().contains(&q))
-                    .collect();
-
-                if filtered.is_empty() {
-                    let msg = if pool.entries.is_empty() {
-                        "No proxies loaded yet. Add a proxy list URL above or paste proxies to populate the pool."
-                    } else {
-                        "No proxies match the current filter."
-                    };
-                    ui.label(RichText::new(msg).size(13.0).color(tokens.text_secondary));
-                } else {
-                    let now = Instant::now();
-                    let row_height = 22.0;
-                    egui::ScrollArea::vertical()
-                        .id_salt("smartproxy_pool_rows")
-                        .max_height(260.0)
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_height, filtered.len(), |ui, range| {
-                            for idx in range {
-                                let entry = filtered[idx];
-                                let (status_text, tooltip, color) = match &entry.health {
-                                    ProxyHealth::Ready => {
-                                        let lat = entry
-                                            .latency_ms
-                                            .map(|ms| format!("Working ({ms}ms)"))
-                                            .unwrap_or_else(|| "Ready".into());
-                                        (lat, None, tokens.success)
-                                    }
-                                    ProxyHealth::Active => {
-                                        ("In use".to_string(), None, tokens.accent_text)
-                                    }
-                                    ProxyHealth::Cooldown509 { until } => {
-                                        let rem = until.saturating_duration_since(now).as_secs();
-                                        (format!("509 ban ({rem}s)"), None, tokens.warning)
-                                    }
-                                    ProxyHealth::Failed(reason) => (
-                                        format!("Failed: {}", short_failure(reason)),
-                                        Some(reason.as_str()),
-                                        tokens.danger,
-                                    ),
-                                };
-                                // Fixed columns: address | status (truncated) | counts. Every
-                                // label is truncated to its column, so a long error can never
-                                // spill over the address or out of the card.
-                                let (row, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), row_height),
-                                    egui::Sense::hover(),
-                                );
-                                let counts_w = 90.0;
-                                let status_w = (row.width() * 0.38).clamp(140.0, 300.0);
-                                let url_w = (row.width() - counts_w - status_w - 16.0).max(60.0);
-                                let col = |x: f32, w: f32| {
-                                    egui::Rect::from_min_size(
-                                        egui::pos2(x, row.top()),
-                                        egui::vec2(w, row.height()),
-                                    )
-                                };
-                                let url_rect = col(row.left(), url_w);
-                                let status_rect = col(url_rect.right() + 8.0, status_w);
-                                let counts_rect = col(row.right() - counts_w, counts_w);
-                                let cell = |ui: &mut egui::Ui,
-                                            rect: egui::Rect,
-                                            text: RichText,
-                                            align: egui::Align|
-                                 -> egui::Response {
-                                    // A child Ui per column: `ui.put` would centre the label.
-                                    let layout = match align {
-                                        egui::Align::Max => {
-                                            egui::Layout::right_to_left(egui::Align::Center)
-                                        }
-                                        _ => egui::Layout::left_to_right(egui::Align::Center),
-                                    };
-                                    ui.scope_builder(
-                                        egui::UiBuilder::new().max_rect(rect).layout(layout),
-                                        |ui| ui.add(egui::Label::new(text).truncate()),
-                                    )
-                                    .inner
-                                };
-                                cell(
-                                    ui,
-                                    url_rect,
-                                    RichText::new(&entry.url).size(12.5).color(tokens.text_primary),
-                                    egui::Align::Min,
-                                );
-                                let status = cell(
-                                    ui,
-                                    status_rect,
-                                    RichText::new(status_text).size(12.0).color(color),
-                                    egui::Align::Min,
-                                );
-                                if let Some(full) = tooltip {
-                                    status.on_hover_text(full);
-                                }
-                                cell(
-                                    ui,
-                                    counts_rect,
-                                    RichText::new(format!(
-                                        "{} ok / {} err",
-                                        entry.successes, entry.failures
-                                    ))
-                                    .size(12.0)
-                                    .color(tokens.text_secondary),
-                                    egui::Align::Max,
-                                );
-                            }
-                        });
-                }
+            ui.add_space(8.0);
+            card(ui, tokens, |ui| behavior(ui, cfg, &mut actions, tokens));
+            ui.add_space(8.0);
+            card(ui, tokens, |ui| {
+                pool_card(ui, cfg, pool, state, dialogs, &mut actions, tokens)
             });
         });
-
     actions
 }
 
-fn section_card(ui: &mut egui::Ui, tokens: &ThemeTokens, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(tokens.surface)
-        .stroke(Stroke::new(1.0_f32, tokens.border))
-        .corner_radius(CornerRadius::same(tokens.card_radius as u8))
-        .inner_margin(Margin::same(14))
+fn editor(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    pool: &SmartProxyPool,
+    state: &mut SmartProxyUiState,
+    actions: &mut Vec<SmartProxyAction>,
+    tokens: &ThemeTokens,
+) {
+    section_title(ui, tokens, "Proxies");
+    muted(
+        ui,
+        tokens,
+        "One per line: host:port, host:port:user:password or user:password@host:port, with \
+         http://, https://, socks4://, socks4a:// or socks5:// in front if needed. Only use \
+         proxies you are allowed to use.",
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("proxy_editor")
+        .max_height(150.0)
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui);
+            ui.add(
+                egui::TextEdit::multiline(&mut state.proxies)
+                    .field()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .hint_text("203.0.113.5:8080"),
+            );
         });
+    section_title(ui, tokens, "Lists From the Web");
+    muted(
+        ui,
+        tokens,
+        "Links to text files with proxies. Auto takes the protocol of bare host:port entries from \
+         the file name, such as socks5.txt.",
+    );
+    let mut remove = None;
+    for (i, (url, protocol)) in state.lists.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let combo = egui::ComboBox::from_id_salt(("list_protocol", i))
+                .height(320.0)
+                .selected_text(protocol.label())
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    for p in ProxyProtocolHint::ALL {
+                        ui.selectable_value(protocol, p, p.label());
+                    }
+                });
+            named(combo.response, "List protocol");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                let loaded = pool.list_len(url);
+                if loaded > 0 {
+                    muted(ui, tokens, format!("{loaded} loaded"));
+                }
+                ui.add(
+                    egui::TextEdit::singleline(url)
+                        .field()
+                        .desired_width(ui.available_width())
+                        .hint_text("https://example.org/socks5.txt"),
+                );
+            });
+        });
+    }
+    if let Some(i) = remove {
+        state.lists.remove(i);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Add List").clicked() {
+            state.lists.push((String::new(), ProxyProtocolHint::Auto));
+        }
+        if ui.button("Import TXT File").clicked() {
+            actions.push(SmartProxyAction::Import);
+        }
+        if ui
+            .add_enabled(!pool.refreshing, primary_button(tokens, "Save"))
+            .clicked()
+            && state.apply(cfg)
+        {
+            actions.push(SmartProxyAction::Save {
+                rebuild: true,
+                refresh: !cfg.smart_proxy.remote_sources.is_empty(),
+            });
+        }
+        if pool.refreshing {
+            ui.spinner();
+            muted(ui, tokens, "Loading the lists");
+        } else if !cfg.smart_proxy.remote_sources.is_empty() && ui.button("Refresh Lists").clicked()
+        {
+            actions.push(SmartProxyAction::Refresh);
+        }
+    });
+    if let Some(e) = &state.error {
+        problem(ui, tokens, e);
+    }
+}
+
+fn behavior(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    actions: &mut Vec<SmartProxyAction>,
+    tokens: &ThemeTokens,
+) {
+    section_title(ui, tokens, "How Downloads Use It");
+    let sp = &mut cfg.smart_proxy;
+    let mut changed = false;
+    let mut check = |ui: &mut egui::Ui, value: &mut bool, label: &str| {
+        changed |= checkbox(ui, tokens, value, label).changed();
+    };
+    check(ui, &mut sp.enabled, "Use SmartProxy for new downloads");
+    check(
+        ui,
+        &mut sp.auto_rotate_on_509,
+        "Switch to a proxy when the direct connection hits MEGA's quota",
+    );
+    check(
+        ui,
+        &mut sp.force_smart_proxy,
+        "Never use the direct connection (usually much slower)",
+    );
+    fold(ui, "More options", false, |ui| {
+        let mut check = |ui: &mut egui::Ui, value: &mut bool, label: &str| {
+            changed |= checkbox(ui, tokens, value, label).changed();
+        };
+        check(
+            ui,
+            &mut sp.rotate_after_success,
+            "Use a different proxy for every block",
+        );
+        check(
+            ui,
+            &mut sp.random_order,
+            "Choose at random among equally good proxies",
+        );
+        check(
+            ui,
+            &mut sp.refresh_on_start,
+            "Reload the lists when MegaRiver starts",
+        );
+        let mut number = |ui: &mut egui::Ui, label, value: &mut u64, range, suffix: &str| {
+            form_row(ui, tokens, label, |ui| {
+                let drag = egui::DragValue::new(value).range(range).suffix(suffix);
+                changed |= named(ui.add(drag), label).changed();
+            });
+        };
+        number(
+            ui,
+            "Connection timeout",
+            &mut sp.timeout_seconds,
+            1..=120,
+            " s",
+        );
+        number(
+            ui,
+            "Longest pause after errors",
+            &mut sp.ban_time_seconds,
+            1..=3600,
+            " s",
+        );
+        number(
+            ui,
+            "Reload lists every (0 = never)",
+            &mut sp.refresh_interval_minutes,
+            0..=10_080,
+            " min",
+        );
+        number(
+            ui,
+            "Try direct again after",
+            &mut sp.direct_hold_minutes,
+            1..=1440,
+            " min",
+        );
+    });
+    if changed {
+        actions.push(SmartProxyAction::Save {
+            rebuild: false,
+            refresh: false,
+        });
+    }
+}
+
+fn pool_card(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    pool: &SmartProxyPool,
+    state: &mut SmartProxyUiState,
+    dialogs: &mut Dialogs,
+    actions: &mut Vec<SmartProxyAction>,
+    tokens: &ThemeTokens,
+) {
+    let now = now();
+    let working = pool.working().count();
+    let blocked = pool.blocked_count();
+    section_title(
+        ui,
+        tokens,
+        &format!(
+            "{}, {working} working, {blocked} blocked",
+            match pool.entries.len() {
+                1 => "1 proxy".to_string(),
+                n => format!("{n} proxies"),
+            }
+        ),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if pool.test.running {
+            if ui.button("Stop Test").clicked() {
+                actions.push(SmartProxyAction::StopTest);
+            }
+            ui.spinner();
+            let done = pool.test.done.load(Ordering::Relaxed);
+            let how = if pool.test.download_check {
+                "256-byte download"
+            } else {
+                "HTTPS"
+            };
+            muted(
+                ui,
+                tokens,
+                format!("{done} of {} tested ({how})", pool.test.total),
+            );
+        } else if ui
+            .add_enabled(
+                !pool.entries.is_empty(),
+                primary_button(tokens, "Test Proxies"),
+            )
+            .clicked()
+        {
+            actions.push(SmartProxyAction::TestAll);
+        }
+        ui.add_enabled_ui(!pool.entries.is_empty() && !pool.test.running, |ui| {
+            if blocked > 0 && ui.button("Unblock All").clicked() {
+                actions.push(SmartProxyAction::UnblockAll);
+            }
+            if ui.button("Remove Failed").clicked() {
+                actions.push(SmartProxyAction::RemoveFailed);
+            }
+            ui.menu_button("More", |ui| {
+                for (label, only_working, enabled) in [
+                    ("Export all addresses", false, true),
+                    ("Export working addresses", true, working > 0),
+                ] {
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        actions.push(SmartProxyAction::Export(only_working));
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("Reset ranking").clicked() {
+                    actions.push(SmartProxyAction::ResetRanking);
+                    ui.close_menu();
+                }
+                if ui.button("Remove all proxies").clicked() {
+                    dialogs.confirm = Some(Confirm::new(
+                        "Remove all proxies?",
+                        "Clears the list and its test results. Saved web lists fill it again at \
+                         their next refresh.",
+                        "Remove All",
+                        |core| {
+                            let mut cfg = (*core.cfg()).clone();
+                            cfg.smart_proxy.manual_proxies.clear();
+                            core.emit(crate::services::UiEvent::SetConfig(Box::new(cfg)));
+                            let mut pool = core.proxies.write().unwrap();
+                            let all = pool.entries.iter().map(|e| e.url.clone()).collect();
+                            pool.remove(&all);
+                        },
+                    ));
+                    ui.close_menu();
+                }
+            });
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        let sp = &mut cfg.smart_proxy;
+        muted(ui, tokens, "Test at once");
+        let drag = egui::DragValue::new(&mut sp.parallel_tests).range(1..=100);
+        let mut changed = named(ui.add(drag), "Test at once").changed();
+        changed |= checkbox(ui, tokens, &mut sp.test_blocked, "Also test blocked").changed();
+        changed |= checkbox(
+            ui,
+            tokens,
+            &mut sp.block_failed_tests,
+            "Block proxies that fail",
+        )
+        .changed();
+        if changed {
+            actions.push(SmartProxyAction::Save {
+                rebuild: false,
+                refresh: false,
+            });
+        }
+    });
+    if let Some(s) = &pool.status {
+        muted(ui, tokens, s);
+    }
+    if let Some(e) = &pool.error {
+        problem(ui, tokens, e);
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (f, label) in [
+            (ProxyFilter::All, "All"),
+            (ProxyFilter::Working, "Working"),
+            (ProxyFilter::Untested, "Untested"),
+            (ProxyFilter::Blocked, "Blocked"),
+        ] {
+            if ui.selectable_label(state.filter == f, label).clicked() {
+                state.filter = f;
+            }
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .field()
+                .desired_width(180.0)
+                .hint_text("Filter IP or scheme..."),
+        );
+    });
+    ui.add_space(4.0);
+
+    let q = state.search.trim().to_ascii_lowercase();
+    let filtered: Vec<&ProxyEntry> = pool
+        .entries
+        .iter()
+        .filter(|e| match state.filter {
+            ProxyFilter::All => true,
+            ProxyFilter::Working => e.stats.verified && !e.stats.is_blocked(now),
+            ProxyFilter::Untested => {
+                !e.stats.verified && !e.stats.is_blocked(now) && e.stats.failures == 0
+            }
+            ProxyFilter::Blocked => e.stats.is_blocked(now),
+        })
+        .filter(|e| q.is_empty() || display_url(&e.url).to_ascii_lowercase().contains(&q))
+        .collect();
+    if filtered.is_empty() {
+        muted(
+            ui,
+            tokens,
+            if pool.entries.is_empty() {
+                "No proxies yet. Paste some above, or add a link to a list, and save."
+            } else {
+                "No proxies match the filter."
+            },
+        );
+        return;
+    }
+    let height = ui.spacing().interact_size.y.max(26.0);
+    egui::ScrollArea::vertical()
+        .id_salt("proxy_rows")
+        .max_height(320.0)
+        .min_scrolled_height(320.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, height, filtered.len(), |ui, range| {
+            for e in &filtered[range] {
+                proxy_row(ui, e, pool.test.running, height, now, actions, tokens);
+            }
+        });
+}
+
+/// Fixed columns: address, state (cut short), rank, buttons. A long error can never spill
+/// over the address or out of the card.
+fn proxy_row(
+    ui: &mut egui::Ui,
+    e: &ProxyEntry,
+    testing: bool,
+    height: f32,
+    now: i64,
+    actions: &mut Vec<SmartProxyAction>,
+    tokens: &ThemeTokens,
+) {
+    let s = &e.stats;
+    let error = s.last_error.as_deref();
+    let failure = || error.map(short_failure).unwrap_or_else(|| "failed".into());
+    let (text, color) = if s.is_blocked(now) {
+        let wait = if s.blocked_until == FOREVER {
+            String::new()
+        } else {
+            format!(", {}", remaining(s.blocked_until))
+        };
+        match s.block {
+            Block::Quota => (format!("MEGA quota used{wait}"), tokens.warning),
+            Block::Cooldown => (format!("Pause: {}{wait}", failure()), tokens.warning),
+            Block::Credentials => ("Blocked: login refused twice".into(), tokens.danger),
+            _ => (format!("Failed: {}", failure()), tokens.danger),
+        }
+    } else if e.active > 0 {
+        ("In use".into(), tokens.accent_text)
+    } else if s.verified {
+        let text = match (s.speed_bps, s.latency_ms) {
+            (b, _) if b > 0 => format!("Works, {}", format_speed(b)),
+            (_, Some(ms)) => format!("Works, {ms} ms"),
+            _ => "Works".into(),
+        };
+        (text, tokens.success)
+    } else if s.failures > 0 {
+        (format!("Failed: {}", failure()), tokens.danger)
+    } else {
+        ("Not tested".into(), tokens.text_secondary)
+    };
+
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let (buttons_w, rank_w) = (170.0, 64.0);
+    let state_w = (row.width() * 0.32).clamp(110.0, 280.0);
+    let url_w = (row.width() - buttons_w - rank_w - state_w - 24.0).max(60.0);
+    let col = |x: f32, w: f32| {
+        egui::Rect::from_min_size(egui::pos2(x, row.top()), Vec2::new(w, row.height()))
+    };
+    let url_rect = col(row.left(), url_w);
+    let state_rect = col(url_rect.right() + 8.0, state_w);
+    let rank_rect = col(state_rect.right() + 8.0, rank_w);
+    let shown = display_url(&e.url);
+    let address = RichText::new(&shown).size(12.5).color(tokens.text_primary);
+    cell(ui, url_rect, address, Align::Min).on_hover_text(shown);
+    let mut tip = format!("{} ok, {} failed", s.successes, s.failures);
+    if let Some(t) = s.last_checked {
+        tip.push_str(&format!("\nLast tested {}", date_time(t)));
+    }
+    if let Some(e) = error {
+        tip.push_str(&format!("\n{e}"));
+    }
+    let state = RichText::new(text).size(12.0).color(color);
+    cell(ui, state_rect, state, Align::Min).on_hover_text(tip);
+    let stars = s.stars(now).unwrap_or(0);
+    if stars > 0 {
+        // Filled out of five: how much this proxy is preferred.
+        for i in 0..5 {
+            let c = egui::pos2(
+                rank_rect.left() + 6.0 + i as f32 * 12.0,
+                rank_rect.center().y,
+            );
+            let color = if i < stars {
+                tokens.success
+            } else {
+                tokens.border
+            };
+            ui.painter().circle_filled(c, 3.5, color);
+        }
+        ui.interact(rank_rect, ui.id().with(("rank", &e.url)), Sense::hover())
+            .on_hover_text(format!("Rank {stars} of 5, from reliability and speed"));
+    }
+    let buttons_rect = col(row.right() - buttons_w, buttons_w);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(buttons_rect)
+            .layout(egui::Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+            ui.spacing_mut().interact_size.y = height - 4.0;
+            let small = |t: &str| egui::Button::new(RichText::new(t).size(11.5));
+            if ui.add(small("Remove")).clicked() {
+                actions.push(SmartProxyAction::Remove(HashSet::from([e.url.clone()])));
+            }
+            if s.is_blocked(now) && ui.add(small("Unblock")).clicked() {
+                actions.push(SmartProxyAction::Unblock(e.url.clone()));
+            }
+            if ui.add_enabled(!testing, small("Test")).clicked() {
+                actions.push(SmartProxyAction::TestOne(e.url.clone()));
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn pasted_lists_become_rows_and_bad_lines_stay_visible() {
+        let mut state = SmartProxyUiState {
+            proxies: "10.0.0.1:80\nsocks5h https://example.org/a.txt\nnonsense\nhttps://github.com/o/r/blob/main/http.txt".into(),
+            lists: vec![(
+                "https://example.org/b.txt\nsocks4 https://example.org/c.txt".into(),
+                ProxyProtocolHint::Http,
+            )],
+            ..Default::default()
+        };
+        let mut cfg = AppConfig::default();
+        assert!(state.apply(&mut cfg));
+        assert_eq!(cfg.smart_proxy.manual_proxies, ["10.0.0.1:80"]);
+        assert!(cfg.smart_proxy.enabled);
+        let lists: Vec<(&str, ProxyProtocolHint)> = cfg
+            .smart_proxy
+            .remote_sources
+            .iter()
+            .map(|s| (s.url.as_str(), s.protocol))
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                ("https://example.org/a.txt", ProxyProtocolHint::Socks5),
+                (
+                    "https://raw.githubusercontent.com/o/r/main/http.txt",
+                    ProxyProtocolHint::Auto
+                ),
+                ("https://example.org/b.txt", ProxyProtocolHint::Http),
+                ("https://example.org/c.txt", ProxyProtocolHint::Socks4),
+            ]
+        );
+        assert!(state.error.as_ref().unwrap().contains("nonsense"));
+        assert!(state.proxies.contains("nonsense"));
+        state
+            .lists
+            .push(("not a link".into(), ProxyProtocolHint::Auto));
+        assert!(!state.apply(&mut cfg));
+    }
 }
 
 #[cfg(test)]
@@ -526,12 +782,15 @@ mod layout_tests {
     fn pool_row_lines_up_hints_are_dim_and_failures_stay_in_their_column() {
         let mut cfg = AppConfig::default();
         cfg.ui.font_scale = 0.85;
-        let mut pool = SmartProxyPool::from_config(&cfg.smart_proxy);
-        pool.replace_proxies(["38.7.207.92:80"].into_iter(), "http");
+        cfg.smart_proxy.manual_proxies = vec!["38.7.207.92:80".into()];
+        let mut pool = SmartProxyPool::new(&cfg.smart_proxy, Default::default());
         let long = "Connect error: error sending request for url (https://g.api.mega.co.nz/): client error (Connect): tunnel error: failed to create underlying connection: tcp connect error: No route to host (os error 113)";
-        pool.mark_tested("http://38.7.207.92:80", Err(long.into()));
+        pool.finish_test(
+            "http://38.7.207.92:80",
+            Err((crate::proxy::Outcome::Unavailable, long.into())),
+        );
         let mut ui_state = SmartProxyUiState::default();
-        let mut editor = String::new();
+        let mut dialogs = Dialogs::default();
 
         let ctx = egui::Context::default();
         let mut raw = egui::RawInput::default();
@@ -546,8 +805,8 @@ mod layout_tests {
                         ui,
                         &mut cfg,
                         &pool,
-                        &mut editor,
                         &mut ui_state,
+                        &mut dialogs,
                         &tokens,
                     );
                 });

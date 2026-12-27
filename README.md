@@ -5,11 +5,11 @@
 <h1 align="center">MegaRiver</h1>
 
 <p align="center">
-  A native MEGA downloader for Linux, rewritten from
-  <a href="https://github.com/tonikelope/megabasterd">MegaBasterd</a> in Rust with
-  <a href="https://github.com/emilk/egui">egui</a>. It handles MEGA file and folder
-  links, MegaCrypter, DLC and ELC containers, and SmartProxy rotation around MEGA's
-  download quota, in one binary with no Java runtime.
+  A native MEGA client for Linux, rewritten from
+  <a href="https://github.com/tonikelope/megabasterd">MegaBasterd</a> and MegaBasterd2 in Rust
+  with <a href="https://github.com/emilk/egui">egui</a>. It downloads, uploads and streams,
+  manages your MEGA accounts, and can continue through SmartProxy when the download quota
+  runs out, in one binary with no Java or Qt.
 </p>
 
 <p align="center">
@@ -19,25 +19,54 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png?v=1" alt="MegaRiver main window on first launch, with the transfer list empty">
+  <img src="docs/screenshot.png?v=2" alt="MegaRiver transfer list with one finished and two running downloads">
 </p>
 
 ---
 
-## Features (MegaBasterd Parity)
+## Features
 
-- **MEGA Public File & Folder Downloads:** Resolves modern (`/file/`, `/folder/`) and legacy (`#!`, `#F!`) links with a MegaBasterd-style folder picker (the shared folder as a tree, sorted A to Z, with folders you can open and tick or untick as a whole; files keep their folder structure on disk), AES-128-CBC attribute decryption, parallel chunked slots (one kept-open connection per slot, MegaBasterd's 2.5 MB to 20 MB chunk sizes, decrypted straight to disk), concurrency limits, and on-the-fly AES-128-CTR decryption.
-- **MegaBasterd-Style Queue:** New downloads join the bottom of the list and start from the top as slots free up. Queued downloads have Move to Top, Up, Down and Move to Bottom buttons that change what downloads next. Completed downloads are listed first. Unfinished downloads survive a restart and start again. Retry re-downloads a failed file in place, and **Cancel All** (top right, asks first) stops every unfinished transfer, deletes its partial file and removes it from the list.
-- **SmartProxy Quota Bypass:**
-  - Supports `IP:Port`, `IP:Port:User:Pass`, `http://...`, `socks4://...`, `socks5://...`, `.txt` file import, remote proxy list URLs, and embedded `#PROXY_LIST_URL` directives.
-  - Paste proxies (`IP:Port`, `IP:Port:User:Pass`, `http://`, `socks4://`, `socks5://`) or proxy list links such as `https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt` into the **Proxies** box on the SmartProxy page, one per line, and click **Save & Load Proxies**. A list's protocol comes from its file name (`socks5.txt`, `socks4.txt`, `http.txt`). Every proxy is then tested against MEGA in the background, and downloads use the fastest working ones first.
-  - Direct-first mode (switches to SmartProxy automatically on MEGA HTTP 509 bandwidth quota errors) or **Force SmartProxy** mode from byte 0. Forcing it sends every download through free public proxies, which is usually much slower than a direct connection, so leave it off unless MEGA blocks you.
-  - Configurable proxy timeout, HTTP 509 ban time, auto-refresh interval, concurrent **Test All Proxies** latency checker, and dead-proxy cleanup.
-- **MegaCrypter, DLC, and ELC Containers:** Resolves password-optional MegaCrypter links and imports `.dlc`, `.elc`, and plain-text link lists.
-- **Encrypted Uploads & Multi-Account Support:** Client-side AES-128-CTR encrypted chunked uploads with optional **Master Password** encryption for stored MEGA sessions.
-- **Local Media Streaming:** Exposes a local HTTP `Range` server so you can stream MEGA video or audio directly in VLC or mpv.
-- **Built-In Utilities:** Clipboard monitor (detects MEGA and MegaCrypter links automatically), File Splitter (`.part001`, `.part002`), File Merger, persistent transfer queue (`queue.json`), global custom proxy, and diagnostic log file (`megariver.log`).
-- **Customizable Interface:** Light and Dark themes, 6 WCAG-verified accent presets (MegaBasterd red by default) plus custom RGB accent, row density, corner radius, text scale, and 60-second speed graph.
+### Downloads
+
+- MEGA file and folder links, old and new formats, links found anywhere in pasted text, MegaCrypter (with password), DLC, ELC and text files.
+- A folder picker that shows the shared folder as a tree, or add whole folders directly.
+- Finished blocks are checked and kept, so a download continues after a restart, a crash or a quota wait. Finished files are verified with MEGA's integrity code and never overwrite an existing file.
+- Queue control: reorder by drag or menu, hold and start later, pause, reconnect, retry. Speed limit, connections per download, a separate folder for unfinished files.
+- Numbered parts (`film.mkv.part1-3`) are joined once all of them are there.
+- A watched folder for text files with links, and a clipboard monitor.
+
+### Uploads
+
+- Files, whole folders or public MEGA links (copied by MEGA, nothing is downloaded), with a tree to leave things out.
+- Choose the account, or let free space decide across all of them. Large files can be split over several accounts.
+- Unfinished uploads continue where they stopped. Thumbnails and previews for photos and videos, resolution and HDR badges, optional technical details as a TXT, optional public links, optional deletion of the originals.
+
+### Accounts
+
+- Add any number of accounts, with two-factor codes. Import MegaDoctor profiles and MegaBasterd2 account backups (`.mb2accounts`), and export the same format.
+- Browse each drive and create folders, rename, move, copy between accounts, delete, and create or remove public links.
+- Check all accounts, search every drive by name or public link, show the recovery key, read Mail.tm mailboxes.
+
+### SmartProxy and general proxy
+
+- HTTP, HTTPS, SOCKS4, SOCKS4a and SOCKS5 proxies, typed in, from a file or from lists on the web that refresh themselves.
+- Tests that really download from MEGA (when you have an account), a ranking by reliability and speed, and separate waits for quota, errors and refused logins.
+- A general proxy for the parts of the app you choose: downloads, uploads, accounts, streaming or everything.
+
+### Everything else
+
+- **Streaming:** plays MEGA videos in mpv, VLC or any other player, including videos stored in parts.
+- **History:** how every transfer, split and join ended, with links and retry.
+- **Automation:** run a command or call a web address when the quota is reached or work finishes.
+- **Security:** accounts, sessions, queue and history are encrypted on disk. The key is kept in the system keyring, in a private file, or behind a master password.
+- **Desktop:** tray icon, notifications, encrypted settings backup, a debug log without names or links.
+- **Appearance:** light and dark themes, six accent colors or your own, row density, corner radius and text size.
+
+`ffmpeg` and `ffprobe` are used for video badges and previews if they are installed.
+
+### Coming from MegaRiver 0.2 or MegaBasterd2
+
+Settings from 0.2 are carried over at the first start. Accounts from MegaBasterd2 can be imported from its account backup, but its full settings backup (`.mb2backup`) cannot be read. MegaRiver is Linux only and in English.
 
 ## Download
 
@@ -79,34 +108,55 @@ Run the test suite:
 cargo test
 ```
 
-Live network tests are skipped by default. These fetch the TheSpeedX SOCKS5, SOCKS4 and HTTP lists and probe every proxy against MEGA:
-
-```bash
-cargo test --release -- --ignored --nocapture --test-threads=1 live_http live_socks4 fetches_real
-```
-
-These resolve a public MEGA folder link, and download its largest file under 40 MB to measure speed:
+Live network tests are skipped by default. These resolve a public MEGA folder link, and download its largest file under 40 MB to measure speed:
 
 ```bash
 MEGA_TEST_LINK='https://mega.nz/folder/...' cargo test --release -- --ignored --nocapture resolves_live_folder
 MEGA_TEST_LINK='https://mega.nz/folder/...' MEGA_TEST_OUT=/tmp/mr cargo test --release -- --ignored --nocapture live_download
 ```
 
+This one signs in to an account of yours, uploads a small file, checks it and deletes it again:
+
+```bash
+MEGA_TEST_EMAIL='...' MEGA_TEST_PASSWORD='...' cargo test --release -- --ignored --nocapture live_upload_round_trip
+```
+
+This one opens a Mail.tm mailbox of yours and reads its messages:
+
+```bash
+MAIL_TEST_ADDRESS='...' MAIL_TEST_PASSWORD='...' cargo test --release -- --ignored --nocapture live_mailbox
+```
+
+The normal test run clicks every button in the app against a local stand-in for MEGA. It takes a minute or two and needs `ffmpeg`.
+
 ## Screenshots
 
-The SmartProxy page after loading TheSpeedX's public HTTP list, while the proxies are tested against MEGA:
+Pictures were taken with a test account and example addresses.
 
-![SmartProxy page with a proxy list loaded](docs/smartproxy.png?v=1)
+The Accounts page with one drive open:
 
-Appearance settings: light or dark mode, accent colour, row density, corner radius and text size:
+![Accounts page showing the files of a test account](docs/accounts.png?v=1)
 
-![Appearance settings](docs/settings.png?v=1)
+The SmartProxy page:
+
+![SmartProxy page with two example proxies](docs/smartproxy.png?v=2)
+
+Appearance settings: light or dark mode, accent color, row density, corner radius and text size:
+
+![Appearance settings](docs/settings.png?v=2)
+
+## Known Limitations
+
+- Signing in, uploading and managing drives are tested against a local stand-in for MEGA, not yet with an account on the real service. Try a small file first, and keep the originals until you have checked the upload. Downloading a public file from MEGA is tested.
+- Mail.tm mailboxes only work while Mail.tm offers email domains. Its list was empty in late December 2026.
 
 ## Keyboard Shortcuts
 
-- `Ctrl+N`: Open Add MEGA / MegaCrypter Download dialog
-- `Ctrl+U`: Open Upload File dialog
-- `Escape`: Close the active dialog or clear focused search
+- `Ctrl+N` or `Ctrl+L`: New Download
+- `Ctrl+U`: New Upload
+- `Ctrl+F`: Filter the accounts
+- `Ctrl` with `+`, `-` or `0`: Zoom
+- `Escape`: Close the open dialog
 
 ## License
 

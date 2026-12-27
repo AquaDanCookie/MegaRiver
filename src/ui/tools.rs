@@ -1,262 +1,334 @@
-use crate::ui::FieldExt;
-use crate::tools::{merge_files, split_file};
+//! File tools: split large files, join parts and open link containers.
+
+use crate::mega::containers::parse_elc_or_text_container;
+use crate::services::history::{HistoryEntry, HistoryKind, Outcome};
+use crate::services::sources::read_text;
+use crate::services::{Core, UiEvent};
+use crate::tools::{find_parts, split_file, Checksum};
+use crate::transfer::format_bytes;
 use crate::ui::theme::ThemeTokens;
-use egui::{CornerRadius, Margin, RichText, Stroke};
+use crate::ui::widgets::{
+    card, checkbox, count, form_row, muted, named, page_title, path_row, primary_button, problem,
+    section_title,
+};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+type Outcomes = Arc<Mutex<Option<Result<String, String>>>>;
+
+/// One running or finished operation.
 #[derive(Default)]
-pub struct ToolsState {
-    pub split_source: String,
-    pub split_output_dir: String,
-    pub split_part_mb: u64,
-    pub split_status: Option<Result<String, String>>,
-
-    pub merge_first_part: String,
-    pub merge_output_file: String,
-    pub merge_status: Option<Result<String, String>>,
+struct Work {
+    pending: Option<Outcomes>,
+    result: Option<Result<String, String>>,
 }
 
-impl ToolsState {
-    pub fn with_defaults(default_dir: PathBuf) -> Self {
-        Self {
-            split_output_dir: default_dir.display().to_string(),
-            split_part_mb: 100,
-            ..Default::default()
+impl Work {
+    fn begin(&mut self) -> Outcomes {
+        let slot = Outcomes::default();
+        self.pending = Some(Arc::clone(&slot));
+        self.result = None;
+        slot
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
+        if let Some(slot) = &self.pending {
+            let done = slot.lock().unwrap().take();
+            if done.is_some() {
+                self.result = done;
+                self.pending = None;
+            }
+        }
+        match &self.result {
+            Some(Ok(t)) => {
+                ui.label(egui::RichText::new(t).size(12.5).color(tokens.success));
+            }
+            Some(Err(e)) => problem(ui, tokens, e),
+            None => {}
         }
     }
 }
 
-pub enum ToolsAction {
-    ImportDlcFile(PathBuf),
-    ImportElcFile(PathBuf),
+pub struct ToolsUi {
+    split_input: String,
+    split_dir: String,
+    split_mb: u64,
+    checksum: bool,
+    split_delete: bool,
+    split: Work,
+    join_input: String,
+    join_delete: bool,
+    join: Work,
 }
 
-pub fn show_tools_view(
-    ui: &mut egui::Ui,
-    state: &mut ToolsState,
-    tokens: &ThemeTokens,
-) -> Vec<ToolsAction> {
-    let mut actions = Vec::new();
+impl Default for ToolsUi {
+    fn default() -> Self {
+        Self {
+            split_input: String::new(),
+            split_dir: String::new(),
+            split_mb: 1024,
+            checksum: true,
+            split_delete: false,
+            split: Work::default(),
+            join_input: String::new(),
+            join_delete: false,
+            join: Work::default(),
+        }
+    }
+}
 
-    ui.label(
-        RichText::new("Tools")
-            .size(20.0)
-            .strong()
-            .color(tokens.text_primary),
-    );
-    ui.label(
-        RichText::new("MegaBasterd utilities for DLC/ELC link containers, splitting large files, and merging parts.")
-            .size(13.0)
-            .color(tokens.text_secondary),
-    );
-    ui.add_space(14.0);
-
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // Link Containers (DLC / ELC)
-            section_card(ui, tokens, |ui| {
-                ui.label(
-                    RichText::new("Link Containers (DLC / ELC)")
-                        .size(14.5)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.label(
-                    RichText::new("Import a .dlc or .elc / .txt container file to extract MEGA and MegaCrypter links into the download dialog.")
-                        .size(12.5)
-                        .color(tokens.text_secondary),
-                );
+impl ToolsUi {
+    pub fn show(&mut self, ui: &mut egui::Ui, core: &Arc<Core>, tokens: &ThemeTokens) {
+        page_title(ui, tokens, "File Tools", "");
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                card(ui, tokens, |ui| self.split_card(ui, core, tokens));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let dlc_btn = egui::Button::new(
-                        RichText::new("Import .DLC File").color(tokens.accent_fg),
-                    )
-                    .fill(tokens.accent)
-                    .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-                    if ui.add(dlc_btn).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("DLC Container", &["dlc"])
-                            .pick_file()
-                        {
-                            actions.push(ToolsAction::ImportDlcFile(path));
-                        }
-                    }
-
-                    if ui.button("Import .ELC / Text File").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("ELC or Text", &["elc", "txt"])
-                            .pick_file()
-                        {
-                            actions.push(ToolsAction::ImportElcFile(path));
-                        }
-                    }
-                });
+                card(ui, tokens, |ui| self.join_card(ui, core, tokens));
+                ui.add_space(8.0);
+                card(ui, tokens, |ui| containers(ui, core, tokens));
             });
+    }
 
-            ui.add_space(12.0);
-
-            // File Splitter
-            section_card(ui, tokens, |ui| {
-                ui.label(
-                    RichText::new("File Splitter")
-                        .size(14.5)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.label(
-                    RichText::new("Split a large file into fixed-size .part001, .part002 chunks before uploading.")
-                        .size(12.5)
-                        .color(tokens.text_secondary),
-                );
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Source file:").size(13.0).color(tokens.text_secondary));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.split_source).field()
-                            .desired_width(340.0)
-                            .hint_text("/path/to/large_file.iso"),
-                    );
-                    if ui.button("Browse").clicked() {
-                        if let Some(f) = rfd::FileDialog::new().pick_file() {
-                            state.split_source = f.display().to_string();
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Output folder:").size(13.0).color(tokens.text_secondary));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.split_output_dir).field()
-                            .desired_width(340.0),
-                    );
-                    if ui.button("Browse").clicked() {
-                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                            state.split_output_dir = d.display().to_string();
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Part size (MB):").size(13.0).color(tokens.text_secondary));
-                    ui.add(
-                        egui::DragValue::new(&mut state.split_part_mb)
-                            .range(1..=10_000)
-                            .speed(10),
-                    );
-                    if ui.button("Split File").clicked() {
-                        let res = split_file(
-                            &PathBuf::from(state.split_source.trim()),
-                            &PathBuf::from(state.split_output_dir.trim()),
-                            state.split_part_mb,
-                        );
-                        state.split_status = Some(res.map(|parts| {
-                            format!("Created {} part file(s).", parts.len())
-                        }));
-                    }
-                });
-
-                if let Some(ref res) = state.split_status {
-                    ui.add_space(6.0);
-                    match res {
-                        Ok(msg) => {
-                            ui.label(RichText::new(msg).size(12.5).color(tokens.success));
-                        }
-                        Err(err) => {
-                            ui.label(RichText::new(err).size(12.5).color(tokens.danger));
-                        }
+    fn split_card(&mut self, ui: &mut egui::Ui, core: &Arc<Core>, tokens: &ThemeTokens) {
+        section_title(ui, tokens, "Split a File");
+        muted(
+            ui,
+            tokens,
+            "Writes numbered parts such as film.mkv.part1-3. MegaRiver and MegaBasterd2 can join them.",
+        );
+        let busy = self.split.pending.is_some();
+        ui.add_enabled_ui(!busy, |ui| {
+            form_row(ui, tokens, "File", |ui| {
+                if path_row(ui, &mut self.split_input, "Choose a file", false) {
+                    self.split_delete = false;
+                    let folder = PathBuf::from(self.split_input.trim());
+                    if let Some(p) = folder.parent() {
+                        self.split_dir = p.display().to_string();
                     }
                 }
             });
-
-            ui.add_space(12.0);
-
-            // File Merger
-            section_card(ui, tokens, |ui| {
-                ui.label(
-                    RichText::new("File Merger")
-                        .size(14.5)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.label(
-                    RichText::new("Select the .part001 file to join all matching .partNNN chunks back into one file.")
-                        .size(12.5)
-                        .color(tokens.text_secondary),
-                );
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("First part (.part001):").size(13.0).color(tokens.text_secondary));
+            form_row(ui, tokens, "Save parts in", |ui| {
+                path_row(ui, &mut self.split_dir, "Folder", true)
+            });
+            form_row(ui, tokens, "Part size", |ui| {
+                named(
                     ui.add(
-                        egui::TextEdit::singleline(&mut state.merge_first_part).field()
-                            .desired_width(310.0)
-                            .hint_text("/path/to/archive.bin.part001"),
-                    );
-                    if ui.button("Browse").clicked() {
-                        if let Some(f) = rfd::FileDialog::new().pick_file() {
-                            state.merge_first_part = f.display().to_string();
-                            if state.merge_output_file.is_empty() {
-                                if let Some(stripped) =
-                                    state.merge_first_part.rsplit_once(".part")
-                                {
-                                    state.merge_output_file = stripped.0.to_string();
-                                }
-                            }
-                        }
-                    }
-                });
+                        egui::DragValue::new(&mut self.split_mb)
+                            .range(1..=1_000_000)
+                            .speed(10)
+                            .suffix(" MB"),
+                    ),
+                    "Part size",
+                );
+            });
+            checkbox(ui, tokens, &mut self.checksum, "Add a .sha1 checksum file");
+            checkbox(
+                ui,
+                tokens,
+                &mut self.split_delete,
+                "Delete the original after splitting",
+            );
+            let input = PathBuf::from(self.split_input.trim());
+            let ready = input.is_file() && !self.split_dir.trim().is_empty();
+            if ui
+                .add_enabled(ready, primary_button(tokens, "Split File"))
+                .clicked()
+            {
+                self.start_split(core, input);
+            }
+        });
+        self.split.show(ui, tokens);
+    }
 
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Output file:").size(13.0).color(tokens.text_secondary));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.merge_output_file).field()
-                            .desired_width(340.0)
-                            .hint_text("/path/to/archive.bin"),
-                    );
-                    if ui.button("Merge Parts").clicked() {
-                        let res = merge_files(
-                            &PathBuf::from(state.merge_first_part.trim()),
-                            &PathBuf::from(state.merge_output_file.trim()),
-                        );
-                        state.merge_status = Some(res.map(|bytes| {
-                            format!(
-                                "Merged {} successfully.",
-                                crate::transfer::format_bytes(bytes)
-                            )
-                        }));
-                    }
-                });
+    fn start_split(&mut self, core: &Arc<Core>, input: PathBuf) {
+        let slot = self.split.begin();
+        let dir = PathBuf::from(self.split_dir.trim());
+        let (bytes, checksum) = (self.split_mb * 1024 * 1024, self.checksum);
+        let delete = std::mem::take(&mut self.split_delete);
+        let core2 = Arc::clone(core);
+        core.spawn(async move {
+            let guard = core2.job("Splitting");
+            let size = std::fs::metadata(&input).map_or(0, |m| m.len());
+            let (job, source) = (Arc::clone(&guard.job), input.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                let before = std::fs::metadata(&source).and_then(|m| Ok((m.len(), m.modified()?)));
+                let made = split_file(&source, &dir, bytes, checksum, &mut |done, total| {
+                    job.set_label(format!("Splitting: {}%", done * 100 / total.max(1)));
+                    !job.is_cancelled()
+                })?;
+                let mut note = "";
+                if delete {
+                    let after =
+                        std::fs::metadata(&source).and_then(|m| Ok((m.len(), m.modified()?)));
+                    let parts = &made[..made.len() - usize::from(checksum)];
+                    let same = matches!((&before, &after), (Ok(a), Ok(b)) if a == b);
+                    let verified = same
+                        && parts_match(&source, parts, &mut |done, total| {
+                            job.set_label(format!(
+                                "Checking the parts: {}%",
+                                done * 100 / total.max(1)
+                            ));
+                            !job.is_cancelled()
+                        });
+                    note = if verified && std::fs::remove_file(&source).is_ok() {
+                        ". The original was deleted"
+                    } else {
+                        ". The original was kept because the parts could not be verified"
+                    };
+                }
+                Ok::<_, String>((made.len() - usize::from(checksum), note))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let name = input.file_name().unwrap_or_default().to_string_lossy();
+            let outcome = if result.is_ok() {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            };
+            let mut entry = HistoryEntry::new(
+                HistoryKind::Split,
+                outcome,
+                name.into(),
+                size,
+                input.clone(),
+            );
+            let shown = result.map(|(n, note)| format!("{} written{note}", count(n, "part")));
+            entry.detail = shown.clone().unwrap_or_else(|e| e);
+            core2.history.add(entry);
+            *slot.lock().unwrap() = Some(shown);
+            core2.repaint();
+        });
+    }
 
-                if let Some(ref res) = state.merge_status {
-                    ui.add_space(6.0);
-                    match res {
-                        Ok(msg) => {
-                            ui.label(RichText::new(msg).size(12.5).color(tokens.success));
-                        }
-                        Err(err) => {
-                            ui.label(RichText::new(err).size(12.5).color(tokens.danger));
-                        }
-                    }
+    fn join_card(&mut self, ui: &mut egui::Ui, core: &Arc<Core>, tokens: &ThemeTokens) {
+        section_title(ui, tokens, "Join Parts");
+        muted(
+            ui,
+            tokens,
+            "Choose any part of a set. The others are found in the same folder, and the result is \
+             checked against its .sha1 file if there is one.",
+        );
+        let busy = self.join.pending.is_some();
+        ui.add_enabled_ui(!busy, |ui| {
+            form_row(ui, tokens, "Any part", |ui| {
+                if path_row(ui, &mut self.join_input, "film.mkv.part1-3", false) {
+                    self.join_delete = false;
+                    self.join.result = None;
                 }
             });
+            checkbox(
+                ui,
+                tokens,
+                &mut self.join_delete,
+                "Delete the parts after the joined file is verified",
+            );
+            let input = PathBuf::from(self.join_input.trim());
+            let set = if self.join_input.trim().is_empty() {
+                None
+            } else {
+                Some(find_parts(&input))
+            };
+            let ready = match &set {
+                Some(Ok((name, parts))) => {
+                    muted(
+                        ui,
+                        tokens,
+                        format!("{} make {name}", count(parts.len(), "part")),
+                    );
+                    true
+                }
+                Some(Err(e)) => {
+                    problem(ui, tokens, e);
+                    false
+                }
+                None => false,
+            };
+            if ui
+                .add_enabled(ready, primary_button(tokens, "Join Parts"))
+                .clicked()
+            {
+                let slot = self.join.begin();
+                let delete = std::mem::take(&mut self.join_delete);
+                let core2 = Arc::clone(core);
+                core.spawn(async move {
+                    let result = Arc::clone(&core2).join_files(input, None, delete).await;
+                    let shown = result.and_then(|j| {
+                        let text = format!("{} ({})", j.path.display(), format_bytes(j.bytes));
+                        match j.checksum {
+                            Checksum::Matches => Ok(format!("Joined {text}. The checksum matches")),
+                            Checksum::Missing => Ok(format!("Joined {text}")),
+                            Checksum::Mismatch => Err(format!(
+                                "{text} does not match its .sha1 checksum. All files were kept"
+                            )),
+                        }
+                    });
+                    *slot.lock().unwrap() = Some(shown);
+                    core2.repaint();
+                });
+            }
         });
-
-    actions
+        self.join.show(ui, tokens);
+    }
 }
 
-fn section_card(ui: &mut egui::Ui, tokens: &ThemeTokens, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(tokens.surface)
-        .stroke(Stroke::new(1.0_f32, tokens.border))
-        .corner_radius(CornerRadius::same(tokens.card_radius as u8))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add_contents(ui);
-        });
+/// Whether the parts together are byte for byte the source.
+fn parts_match(
+    source: &std::path::Path,
+    parts: &[PathBuf],
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> bool {
+    use std::io::Read;
+    let mut compare = || -> std::io::Result<bool> {
+        let mut whole = std::fs::File::open(source)?;
+        let total = whole.metadata()?.len();
+        let (mut a, mut b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        let mut done = 0;
+        for p in parts {
+            let mut part = std::fs::File::open(p)?;
+            loop {
+                let n = part.read(&mut a)?;
+                if n == 0 {
+                    break;
+                }
+                whole.read_exact(&mut b[..n])?;
+                done += n as u64;
+                if a[..n] != b[..n] || !progress(done, total) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(done == total)
+    };
+    compare().unwrap_or(false)
+}
+
+fn containers(ui: &mut egui::Ui, core: &Arc<Core>, tokens: &ThemeTokens) {
+    section_title(ui, tokens, "Link Containers");
+    muted(
+        ui,
+        tokens,
+        "Puts the links of a DLC, ELC or text file in the download editor. Opening a DLC sends \
+         its key identifier to JDownloader's key service.",
+    );
+    ui.horizontal(|ui| {
+        if ui.button("Open DLC").clicked() {
+            let picked = crate::ui::outside::pick_file(Some(("DLC container", &["dlc"])), None);
+            if let Some(p) = picked {
+                core.spawn(Arc::clone(core).import_dlc(p));
+            }
+        }
+        if ui.button("Open ELC or Text File").clicked() {
+            let picked =
+                crate::ui::outside::pick_file(Some(("ELC or text", &["elc", "txt"])), None);
+            if let Some(p) = picked {
+                match read_text(&p).and_then(|t| parse_elc_or_text_container(&t)) {
+                    Ok(links) => core.emit(UiEvent::AddLinks(links.join("\n"))),
+                    Err(e) => core.fail(e),
+                }
+            }
+        }
+    });
 }

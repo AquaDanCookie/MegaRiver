@@ -1,35 +1,35 @@
+pub mod account;
+pub mod api;
 pub mod containers;
 pub mod crypto;
 pub mod downloader;
+#[cfg(test)]
+pub mod fake;
+pub mod links;
 pub mod streamer;
 pub mod uploader;
 
+use crate::mega::api::{Api, ApiError};
 use crate::mega::crypto::{
     decode_base64url, decrypt_attributes, decrypt_node_key, encode_base64url, parse_file_key,
     MegaFileKey,
 };
-use reqwest::Client;
+use crate::mega::links::{parse_mega_link, MegaLink, Selected};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-const MEGA_API_URL: &str = "https://g.api.mega.co.nz/cs";
-static REQ_SEQ: AtomicU64 = AtomicU64::new(100_000);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MegaLink {
-    File {
-        handle: String,
-        key_b64: String,
-    },
-    Folder {
-        handle: String,
-        key_b64: String,
-        subfile_handle: Option<String>,
-    },
+/// What a MegaCrypter site handed out with a file. New download addresses need it, even
+/// after the link itself has expired.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct McAccess {
+    pub token: Option<String>,
+    /// Derived from the link's password, which itself is not kept.
+    pub key: Option<[u8; 32]>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ResolvedMegaFile {
     pub handle: String,
     pub parent_folder_handle: Option<String>,
@@ -41,6 +41,11 @@ pub struct ResolvedMegaFile {
     /// Folders from the shared root folder down to the file's parent, e.g.
     /// `["Show", "Season 1"]`. Empty for plain file links.
     pub folder_path: Vec<String>,
+    /// Account whose session and quota fetch this file. `None` downloads anonymously.
+    pub account: Option<String>,
+    /// The file is in `account`'s own drive rather than behind a public link.
+    pub private: bool,
+    pub mc_access: McAccess,
 }
 
 impl ResolvedMegaFile {
@@ -62,7 +67,7 @@ impl ResolvedMegaFile {
 
 /// Picks the encrypted key for a public folder link out of a node's `k` field, which is
 /// `id:key` or, for nodes shared several times, `id:key/id:key/...`.
-fn pick_node_key<'a>(field: &'a str, root_handle: &str) -> &'a str {
+pub(crate) fn pick_node_key<'a>(field: &'a str, root_handle: &str) -> &'a str {
     let entries = || field.split('/').filter_map(|e| e.split_once(':'));
     entries()
         .find(|(id, _)| *id == root_handle)
@@ -91,338 +96,210 @@ pub fn safe_path_part(name: &str) -> String {
     }
 }
 
-/// Parses modern (`/file/`, `/folder/`) and legacy (`#!`, `#F!`) MEGA public URLs.
-pub fn parse_mega_link(raw: &str) -> Result<MegaLink, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Empty link".into());
-    }
-
-    // Check `/folder/` before `/file/` because folder links can contain `/file/<subhandle>`.
-    if let Some(idx) = trimmed.find("/folder/") {
-        let rest = &trimmed[idx + 8..];
-        let (handle, after_hash) = rest
-            .split_once('#')
-            .ok_or_else(|| "Missing folder key after '#' in MEGA folder link".to_string())?;
-        let (key_b64, subfile_handle) = if let Some((k, sub)) = after_hash.split_once("/file/") {
-            (k.trim().to_string(), Some(sub.trim().to_string()))
-        } else {
-            (after_hash.trim().to_string(), None)
-        };
-        return Ok(MegaLink::Folder {
-            handle: handle.trim().to_string(),
-            key_b64,
-            subfile_handle,
-        });
-    }
-
-    // Modern format: https://mega.nz/file/<handle>#<key>
-    if let Some(idx) = trimmed.find("/file/") {
-        let rest = &trimmed[idx + 6..];
-        let (handle, key) = rest
-            .split_once('#')
-            .ok_or_else(|| "Missing decryption key after '#' in MEGA file link".to_string())?;
-        return Ok(MegaLink::File {
-            handle: handle.trim().to_string(),
-            key_b64: key.trim().to_string(),
-        });
-    }
-
-    // Legacy file format: https://mega.nz/#!<handle>!<key>
-    if let Some(idx) = trimmed.find("#!") {
-        let rest = &trimmed[idx + 2..];
-        let (handle, key) = rest
-            .split_once('!')
-            .ok_or_else(|| "Invalid legacy MEGA file link format".to_string())?;
-        return Ok(MegaLink::File {
-            handle: handle.trim().to_string(),
-            key_b64: key.trim().to_string(),
-        });
-    }
-
-    // Legacy folder format: https://mega.nz/#F!<handle>!<key>
-    if let Some(idx) = trimmed.find("#F!") {
-        let rest = &trimmed[idx + 3..];
-        let (handle, key) = rest
-            .split_once('!')
-            .ok_or_else(|| "Invalid legacy MEGA folder link format".to_string())?;
-        return Ok(MegaLink::Folder {
-            handle: handle.trim().to_string(),
-            key_b64: key.trim().to_string(),
-            subfile_handle: None,
-        });
-    }
-
-    Err(format!("Unrecognized MEGA link format: {trimmed}"))
-}
-
-pub fn extract_mega_links(multiline_input: &str) -> Vec<String> {
-    multiline_input
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(ToString::to_string)
-        .collect()
-}
-
-pub fn mega_error_message(code: i64) -> String {
-    match code {
-        -1 => "Internal MEGA error (-1)".into(),
-        -2 => "Invalid API arguments (-2)".into(),
-        -3 => "Temporary MEGA congestion, retry shortly (-3)".into(),
-        -4 => "MEGA rate limit exceeded (-4)".into(),
-        -9 => "File or folder not found on MEGA (-9)".into(),
-        -11 => "Access denied (-11)".into(),
-        -14 => "Invalid decryption key (-14)".into(),
-        -16 => "Account blocked (-16)".into(),
-        -17 => "Bandwidth quota exceeded (-17)".into(),
-        -18 => "Resource temporarily unavailable (-18)".into(),
-        other => format!("MEGA API returned error code {other}"),
-    }
-}
-
-pub async fn api_call(
-    client: &Client,
-    payload: Value,
-    extra_query: Option<&str>,
-) -> Result<Value, String> {
-    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let url = match extra_query {
-        Some(q) if !q.is_empty() => format!("{MEGA_API_URL}?id={seq}&{q}"),
-        _ => format!("{MEGA_API_URL}?id={seq}"),
-    };
-
-    let resp = client
-        .post(&url)
-        .json(&json!([payload]))
-        .send()
-        .await
-        .map_err(|e| format!("Network request to MEGA API failed: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("MEGA API HTTP status {}", resp.status()));
-    }
-
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to decode MEGA API JSON: {e}"))?;
-
-    if let Some(code) = body.as_i64() {
-        return Err(mega_error_message(code));
-    }
-
-    let first = body
-        .as_array()
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| "Empty response from MEGA API".to_string())?;
-
-    if let Some(code) = first.as_i64() {
-        return Err(mega_error_message(code));
-    }
-
-    Ok(first.clone())
-}
-
 /// Resolves a MEGA file or folder link into downloadable file descriptors with decrypted names and keys.
-pub async fn resolve_link(
-    client: &Client,
-    raw_link: &str,
-) -> Result<Vec<ResolvedMegaFile>, String> {
+pub async fn resolve_link(api: &Api, raw_link: &str) -> Result<Vec<ResolvedMegaFile>, String> {
     let parsed = parse_mega_link(raw_link)?;
-    match parsed {
-        MegaLink::File { handle, key_b64 } => {
-            let file_key = parse_file_key(&key_b64)?;
-            let res = api_call(
-                client,
-                json!({
-                    "a": "g",
-                    "g": 1,
-                    "p": handle
-                }),
-                None,
-            )
-            .await?;
-
-            let size = res["s"]
-                .as_u64()
-                .ok_or_else(|| "MEGA response missing file size".to_string())?;
-            let at = res["at"]
-                .as_str()
-                .ok_or_else(|| "MEGA response missing file attributes".to_string())?;
-            let attrs = decrypt_attributes(at, &file_key.aes_key)?;
-            let download_url = res["g"].as_str().map(ToString::to_string);
-
-            Ok(vec![ResolvedMegaFile {
-                handle,
-                parent_folder_handle: None,
-                name: attrs.name,
-                size,
-                file_key,
-                download_url,
-                source_link: raw_link.to_string(),
-                folder_path: Vec::new(),
-            }])
-        }
-        MegaLink::Folder {
+    let (file, folder) = match &parsed {
+        MegaLink::File { handle, key_b64 } => (Some((handle, key_b64)), None),
+        MegaLink::FolderFile {
             handle,
             key_b64,
-            subfile_handle,
-        } => {
-            let folder_key_vec = decode_base64url(&key_b64)?;
-            if folder_key_vec.len() != 16 {
-                return Err(format!(
-                    "Expected 16-byte MEGA folder key, got {} bytes",
-                    folder_key_vec.len()
-                ));
-            }
-            let mut folder_key = [0u8; 16];
-            folder_key.copy_from_slice(&folder_key_vec);
-
-            let res = api_call(
-                client,
-                json!({
-                    "a": "f",
-                    "c": 1,
-                    "ca": 1,
-                    "r": 1
-                }),
-                Some(&format!("n={handle}")),
-            )
+            folder,
+        } => (Some((handle, key_b64)), Some(folder.clone())),
+        MegaLink::Folder { .. } => (None, None),
+    };
+    if let Some((handle, key_b64)) = file {
+        let file_key = parse_file_key(key_b64)?;
+        let field = if folder.is_some() { "n" } else { "p" };
+        let res = api
+            .in_folder(folder.as_deref())
+            .call(json!({ "a": "g", "g": 1, "ssl": 2, field: handle }))
             .await?;
-
-            let nodes = res["f"]
-                .as_array()
-                .ok_or_else(|| "MEGA folder response missing file list".to_string())?;
-
-            // The shared root is the node whose parent isn't in the response. A node shared
-            // more than once has several keys ("id:key/id:key"); the one for this link is
-            // the entry whose id is the root's handle.
-            let handles: std::collections::HashSet<&str> =
-                nodes.iter().filter_map(|n| n["h"].as_str()).collect();
-            let root_handle = nodes
-                .iter()
-                .find(|n| n["p"].as_str().map_or(true, |p| !handles.contains(p)))
-                .and_then(|n| n["h"].as_str())
-                .unwrap_or_default();
-            fn node_key<'a>(node: &'a Value, root_handle: &str) -> Option<&'a str> {
-                node["k"].as_str().map(|k| pick_node_key(k, root_handle))
-            }
-
-            // Folder nodes first: handle -> (parent handle, decrypted name), so each
-            // file can get its folder path.
-            let mut folders: HashMap<String, (Option<String>, String)> = HashMap::new();
-            for node in nodes.iter().filter(|n| n["t"].as_i64() == Some(1)) {
-                let Some(h) = node["h"].as_str() else {
-                    continue;
-                };
-                let name = node_key(node, root_handle)
-                    .and_then(|k| decrypt_node_key(k, &folder_key).ok())
-                    .and_then(|key| <[u8; 16]>::try_from(&key[..16]).ok())
-                    .and_then(|key| {
-                        node["a"]
-                            .as_str()
-                            .and_then(|at| decrypt_attributes(at, &key).ok())
-                    })
-                    .map(|a| a.name)
-                    .unwrap_or_else(|| h.to_string());
-                folders.insert(
-                    h.to_string(),
-                    (node["p"].as_str().map(ToString::to_string), name),
-                );
-            }
-            let folder_path_of = |parent: Option<&str>| {
-                let mut path = Vec::new();
-                let mut cur = parent;
-                while let Some((up, name)) = cur.and_then(|h| folders.get(h)) {
-                    // Guards against a malformed response whose parents form a loop.
-                    if path.len() >= 256 {
-                        break;
-                    }
-                    path.push(name.clone());
-                    cur = up.as_deref();
-                }
-                path.reverse();
-                path
-            };
-
-            let mut files = Vec::new();
-            for node in nodes {
-                // Node type 0 = file, 1 = directory
-                if node["t"].as_i64() != Some(0) {
-                    continue;
-                }
-                let node_handle = match node["h"].as_str() {
-                    Some(h) => h.to_string(),
-                    None => continue,
-                };
-                if let Some(ref target) = subfile_handle {
-                    if &node_handle != target {
-                        continue;
-                    }
-                }
-                let size = node["s"].as_u64().unwrap_or(0);
-                let Some(enc_key_b64) = node_key(node, root_handle) else {
-                    continue;
-                };
-
-                let Ok(dec_key_bytes) = decrypt_node_key(enc_key_b64, &folder_key) else {
-                    continue;
-                };
-                let Ok(file_key) = parse_file_key(&encode_base64url(&dec_key_bytes)) else {
-                    continue;
-                };
-                let name = node["a"]
-                    .as_str()
-                    .and_then(|at| decrypt_attributes(at, &file_key.aes_key).ok())
-                    .map(|a| a.name)
-                    .unwrap_or_else(|| format!("{node_handle}.bin"));
-
-                // A link to one file inside a folder saves just that file, like a file link.
-                let folder_path = if subfile_handle.is_some() {
-                    Vec::new()
-                } else {
-                    folder_path_of(node["p"].as_str())
-                };
-                files.push(ResolvedMegaFile {
-                    handle: node_handle,
-                    parent_folder_handle: Some(handle.clone()),
-                    name,
-                    size,
-                    file_key,
-                    download_url: None,
-                    source_link: raw_link.to_string(),
-                    folder_path,
-                });
-            }
-
-            if files.is_empty() {
-                return Err("No downloadable files found in this MEGA folder".into());
-            }
-            Ok(files)
-        }
+        let size = res["s"]
+            .as_u64()
+            .ok_or("MEGA did not return the file size")?;
+        let at = res["at"]
+            .as_str()
+            .ok_or("MEGA did not return the file name")?;
+        let attrs = decrypt_attributes(at, &file_key.aes_key)?;
+        return Ok(vec![ResolvedMegaFile {
+            handle: handle.clone(),
+            parent_folder_handle: folder,
+            name: attrs.name,
+            size,
+            file_key,
+            download_url: res["g"].as_str().map(ToString::to_string),
+            source_link: raw_link.to_string(),
+            ..Default::default()
+        }]);
     }
+    let MegaLink::Folder {
+        handle,
+        key_b64,
+        selected,
+    } = parsed
+    else {
+        unreachable!("file links return above");
+    };
+    let folder_key = <[u8; 16]>::try_from(decode_base64url(&key_b64)?)
+        .map_err(|_| "The folder link's key is incomplete".to_string())?;
+    let res = api
+        .in_folder(Some(&handle))
+        .call(json!({ "a": "f", "c": 1, "ca": 1, "r": 1 }))
+        .await?;
+    let nodes = res["f"]
+        .as_array()
+        .ok_or("MEGA did not return the folder's contents")?;
+    folder_files(nodes, &handle, &folder_key, selected.as_ref(), raw_link)
 }
 
-/// Fetches a fresh temporary download URL for a MEGA file (standalone or inside a public folder).
-pub async fn fetch_download_url(
-    client: &Client,
-    handle: &str,
-    parent_folder_handle: Option<&str>,
-) -> Result<String, String> {
-    let (payload, query) = match parent_folder_handle {
-        Some(folder) => (
-            json!({ "a": "g", "g": 1, "n": handle }),
-            Some(format!("n={folder}")),
-        ),
-        None => (json!({ "a": "g", "g": 1, "p": handle }), None),
+/// Decrypts a public folder listing into files with their folder paths.
+fn folder_files(
+    nodes: &[Value],
+    folder_handle: &str,
+    folder_key: &[u8; 16],
+    selected: Option<&Selected>,
+    raw_link: &str,
+) -> Result<Vec<ResolvedMegaFile>, String> {
+    // The shared root is the node whose parent isn't in the response. A node shared
+    // more than once has several keys ("id:key/id:key"); the one for this link is
+    // the entry whose id is the root's handle.
+    let handles: std::collections::HashSet<&str> =
+        nodes.iter().filter_map(|n| n["h"].as_str()).collect();
+    let root_handle = nodes
+        .iter()
+        .find(|n| n["p"].as_str().is_none_or(|p| !handles.contains(p)))
+        .and_then(|n| n["h"].as_str())
+        .unwrap_or_default();
+    fn node_key<'a>(node: &'a Value, root_handle: &str) -> Option<&'a str> {
+        node["k"].as_str().map(|k| pick_node_key(k, root_handle))
+    }
+
+    // Folder nodes first: handle -> (parent handle, decrypted name), so each
+    // file can get its folder path.
+    let mut folders: HashMap<String, (Option<String>, String)> = HashMap::new();
+    for node in nodes.iter().filter(|n| n["t"].as_i64() == Some(1)) {
+        let Some(h) = node["h"].as_str() else {
+            continue;
+        };
+        let name = node_key(node, root_handle)
+            .and_then(|k| decrypt_node_key(k, folder_key).ok())
+            .and_then(|key| <[u8; 16]>::try_from(&key[..16]).ok())
+            .and_then(|key| {
+                node["a"]
+                    .as_str()
+                    .and_then(|at| decrypt_attributes(at, &key).ok())
+            })
+            .map(|a| a.name)
+            .unwrap_or_else(|| h.to_string());
+        folders.insert(
+            h.to_string(),
+            (node["p"].as_str().map(ToString::to_string), name),
+        );
+    }
+    let folder_path_of = |parent: Option<&str>| {
+        let mut path = Vec::new();
+        let mut cur = parent;
+        while let Some((up, name)) = cur.and_then(|h| folders.get(h)) {
+            // Guards against a malformed response whose parents form a loop.
+            if path.len() >= 256 {
+                break;
+            }
+            path.push(name.clone());
+            cur = up.as_deref();
+        }
+        path.reverse();
+        path
     };
 
-    let res = api_call(client, payload, query.as_deref()).await?;
+    let inside = |parent: Option<&str>, target: &str| {
+        let mut cur = parent;
+        for _ in 0..256 {
+            match cur {
+                Some(h) if h == target => return true,
+                Some(h) => cur = folders.get(h).and_then(|(up, _)| up.as_deref()),
+                None => return false,
+            }
+        }
+        false
+    };
+
+    let mut files = Vec::new();
+    for node in nodes {
+        // Node type 0 = file, 1 = directory
+        if node["t"].as_i64() != Some(0) {
+            continue;
+        }
+        let node_handle = match node["h"].as_str() {
+            Some(h) => h.to_string(),
+            None => continue,
+        };
+        match selected {
+            Some(Selected::File(h)) if *h != node_handle => continue,
+            Some(Selected::Folder(h)) if !inside(node["p"].as_str(), h) => continue,
+            _ => {}
+        }
+        let size = node["s"].as_u64().unwrap_or(0);
+        let Some(enc_key_b64) = node_key(node, root_handle) else {
+            continue;
+        };
+
+        let Ok(dec_key_bytes) = decrypt_node_key(enc_key_b64, folder_key) else {
+            continue;
+        };
+        let Ok(file_key) = parse_file_key(&encode_base64url(&dec_key_bytes)) else {
+            continue;
+        };
+        let name = node["a"]
+            .as_str()
+            .and_then(|at| decrypt_attributes(at, &file_key.aes_key).ok())
+            .map(|a| a.name)
+            .unwrap_or_else(|| format!("{node_handle}.bin"));
+
+        // A link to one file inside a folder saves just that file, like a file link.
+        let folder_path = match selected {
+            Some(Selected::File(_)) => Vec::new(),
+            // A link to a subfolder starts at that subfolder.
+            Some(Selected::Folder(h)) => {
+                let skip = folders
+                    .get(h)
+                    .map_or(0, |(up, _)| folder_path_of(up.as_deref()).len());
+                folder_path_of(node["p"].as_str()).split_off(skip)
+            }
+            None => folder_path_of(node["p"].as_str()),
+        };
+        files.push(ResolvedMegaFile {
+            handle: node_handle,
+            parent_folder_handle: Some(folder_handle.to_string()),
+            name,
+            size,
+            file_key,
+            download_url: None,
+            source_link: raw_link.to_string(),
+            folder_path,
+            ..Default::default()
+        });
+    }
+
+    if files.is_empty() {
+        return Err("No downloadable files found in this MEGA folder".into());
+    }
+    Ok(files)
+}
+
+/// Fetches a fresh temporary download URL. `api` must carry the session when the file
+/// belongs to an account.
+pub async fn fetch_download_url(api: &Api, file: &ResolvedMegaFile) -> Result<String, ApiError> {
+    let in_drive = file.private || file.parent_folder_handle.is_some();
+    let field = if in_drive { "n" } else { "p" };
+    let res = api
+        .in_folder(file.parent_folder_handle.as_deref())
+        .call(json!({ "a": "g", "g": 1, "ssl": 2, field: file.handle }))
+        .await?;
     res["g"]
         .as_str()
-        .map(ToString::to_string)
-        .ok_or_else(|| "MEGA API did not return a download URL".to_string())
+        .map(|u| u.trim_end_matches('/').to_string())
+        .ok_or_else(|| ApiError::Invalid("no download address".into()))
 }
 
 #[cfg(test)]
@@ -439,44 +316,64 @@ mod tests {
     }
 
     #[test]
-    fn parses_modern_and_legacy_mega_links() {
-        let f = parse_mega_link("https://mega.nz/file/AbCd1234#XyZ98765").unwrap();
+    fn a_subfolder_link_lists_only_that_branch() {
+        use crate::mega::crypto::{encrypt_attributes, encrypt_key};
+        let share = [5u8; 16];
+        let dir = |h: &str, p: &str, name: &str| {
+            let key = [h.as_bytes()[0]; 16];
+            json!({ "h": h, "p": p, "t": 1,
+                "k": format!("root:{}", encode_base64url(&encrypt_key(&key, &share))),
+                "a": encrypt_attributes(name, &key).unwrap() })
+        };
+        let file = |h: &str, p: &str, name: &str| {
+            let key = MegaFileKey::random();
+            json!({ "h": h, "p": p, "t": 0, "s": 3,
+                "k": format!("root:{}", encode_base64url(&encrypt_key(&key.to_raw(), &share))),
+                "a": encrypt_attributes(name, &key.aes_key).unwrap() })
+        };
+        let nodes = [
+            dir("root", "outside", "Show"),
+            dir("s1", "root", "Season 1"),
+            dir("x", "s1", "Extras"),
+            file("a", "root", "readme.txt"),
+            file("b", "s1", "e1.mkv"),
+            file("c", "x", "bts.mkv"),
+        ];
+        let paths = |sel: Option<Selected>| -> Vec<String> {
+            folder_files(&nodes, "Fold1234", &share, sel.as_ref(), "link")
+                .unwrap()
+                .iter()
+                .map(|f| f.relative_path().display().to_string())
+                .collect()
+        };
         assert_eq!(
-            f,
-            MegaLink::File {
-                handle: "AbCd1234".into(),
-                key_b64: "XyZ98765".into(),
-            }
+            paths(None),
+            [
+                "Show/readme.txt",
+                "Show/Season 1/e1.mkv",
+                "Show/Season 1/Extras/bts.mkv"
+            ]
         );
-
-        let legacy_f = parse_mega_link("https://mega.nz/#!AbCd1234!XyZ98765").unwrap();
-        assert_eq!(legacy_f, f);
-
-        let folder = parse_mega_link("https://mega.nz/folder/Fld123#FldKey99/file/Sub456").unwrap();
         assert_eq!(
-            folder,
-            MegaLink::Folder {
-                handle: "Fld123".into(),
-                key_b64: "FldKey99".into(),
-                subfile_handle: Some("Sub456".into()),
-            }
+            paths(Some(Selected::Folder("s1".into()))),
+            ["Season 1/e1.mkv", "Season 1/Extras/bts.mkv"]
         );
-
-        assert!(parse_mega_link("https://example.com/not-mega").is_err());
+        assert_eq!(paths(Some(Selected::File("c".into()))), ["bts.mkv"]);
     }
 }
 
 #[cfg(test)]
 mod live_tests {
+    use super::api::Api;
+
     /// Resolves a real public folder link over the network. Run by hand:
     /// `MEGA_TEST_LINK=... cargo test --release -- --ignored resolves_live_folder --nocapture`
-    #[test]
+    #[tokio::test]
     #[ignore = "needs network and MEGA_TEST_LINK"]
-    fn resolves_live_folder() {
+    async fn resolves_live_folder() {
         let link = std::env::var("MEGA_TEST_LINK").unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let client = reqwest::Client::new();
-        let files = rt.block_on(super::resolve_link(&client, &link)).unwrap();
+        let api = Api::new(reqwest::Client::new());
+        let files = super::resolve_link(&api, &link).await.unwrap();
         println!("{} files", files.len());
         let mut dirs = std::collections::BTreeMap::new();
         for f in &files {
@@ -487,80 +384,94 @@ mod live_tests {
         }
     }
 
-    /// Downloads the largest file under 40 MB from MEGA_TEST_LINK directly (no proxy)
-    /// through the real downloader and reports its speed. Run by hand:
+    /// Downloads the largest file under 40 MB from MEGA_TEST_LINK directly (no proxy).
+    /// Success means MEGA's own file MAC matched. Run by hand:
     /// `MEGA_TEST_LINK=... MEGA_TEST_OUT=/tmp/x cargo test --release -- --ignored live_download --nocapture`
-    #[test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs network, MEGA_TEST_LINK and MEGA_TEST_OUT"]
-    fn live_download() {
-        use crate::mega::downloader::{run_download, DownloadParams};
-        use crate::proxy::SmartProxyPool;
-        use crate::transfer::{TransferItem, TransferKind, TransferStatus, TransferStore};
-        use std::sync::{Arc, RwLock};
+    async fn live_download() {
+        use crate::mega::downloader::{run_download, DownloadJob};
+        use crate::transfer::{End, TransferControl};
 
         let link = std::env::var("MEGA_TEST_LINK").unwrap();
         let out = std::path::PathBuf::from(std::env::var("MEGA_TEST_OUT").unwrap());
-        let slots: usize = std::env::var("MEGA_TEST_SLOTS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(6);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let files = rt
-            .block_on(super::resolve_link(&reqwest::Client::new(), &link))
-            .unwrap();
-        let file = files
+        let core = crate::services::Core::for_tests("https://g.api.mega.co.nz").await;
+        let api = core.api(crate::config::ProxyScope::Downloads).unwrap();
+        let file = super::resolve_link(&api, &link)
+            .await
+            .unwrap()
             .into_iter()
             .filter(|f| f.size < 40 * 1024 * 1024)
             .max_by_key(|f| f.size)
             .unwrap();
-        let dest = out.join(super::safe_path_part(&file.name));
-        let item = TransferItem::new(
-            TransferKind::Download,
-            file.name.clone(),
-            link.clone(),
-            dest.clone(),
-            file.size,
-            slots,
-        );
-        let (id, control) = (item.id, item.control.clone());
-        let mut store = TransferStore::default();
-        store.items.push(item);
-        let store = Arc::new(RwLock::new(store));
-        let pool = Arc::new(RwLock::new(
-            SmartProxyPool::from_config(&Default::default()),
-        ));
         let size = file.size;
         let started = std::time::Instant::now();
-        rt.block_on(run_download(
-            DownloadParams {
-                transfer_id: id,
-                file,
-                dest_path: dest.clone(),
-                slots,
-                speed_limit_kbps: 0,
-                custom_proxy: None,
-                control,
-            },
-            Arc::clone(&store),
-            pool,
-        ));
+        let job = DownloadJob {
+            id: uuid::Uuid::new_v4(),
+            dest: out.join(file.relative_path()),
+            file,
+            temp_dir: None,
+            smart_proxy: false,
+            slots: 6,
+            control: TransferControl::default(),
+        };
+        let end = run_download(core, job).await;
         let secs = started.elapsed().as_secs_f64();
-        let s = store.read().unwrap();
-        let item = &s.items[0];
-        println!("status {:?}", item.status);
-        for l in &item.logs {
-            println!("  {l}");
-        }
-        assert_eq!(item.status, TransferStatus::Completed);
-        let data = std::fs::read(&dest).unwrap();
-        assert_eq!(data.len() as u64, size);
+        println!("{end:?}");
+        assert!(matches!(end, End::Done(_)));
         println!(
-            "{:.1} MB in {secs:.2}s = {:.2} MB/s with {slots} slots, starts with {:02X?}",
+            "{:.1} MB in {secs:.2}s = {:.2} MB/s",
             size as f64 / 1048576.0,
-            size as f64 / 1048576.0 / secs,
-            &data[..4]
+            size as f64 / 1048576.0 / secs
         );
-        // MP3 files start with an ID3 tag or an MPEG frame sync.
-        assert!(data.starts_with(b"ID3") || (data[0] == 0xFF && data[1] & 0xE0 == 0xE0));
+    }
+
+    /// Uploads to a real account and downloads the file back through its public link, then
+    /// deletes it. Run by hand with an account you own:
+    /// `MEGA_TEST_EMAIL=... MEGA_TEST_PASSWORD=... cargo test --release -- --ignored live_upload --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs network, MEGA_TEST_EMAIL and MEGA_TEST_PASSWORD"]
+    async fn live_upload_round_trip() {
+        use crate::mega::uploader::{run_upload, UploadJob};
+        use crate::transfer::upload::{Source, UploadSpec};
+        use crate::transfer::{scheduler::upload_item, End};
+
+        let email = std::env::var("MEGA_TEST_EMAIL").unwrap().to_lowercase();
+        let password = std::env::var("MEGA_TEST_PASSWORD").unwrap();
+        let core = crate::services::Core::for_tests("https://g.api.mega.co.nz").await;
+        core.accounts
+            .import(&[(email.clone(), password)], false, true);
+        let code = std::env::var("MEGA_TEST_CODE").ok();
+        core.open_account(&email, code.as_deref()).await.unwrap();
+        let spec = UploadSpec {
+            account: email.clone(),
+            base: None,
+            remote_dir: String::new(),
+            name: format!("megariver_test_{}.txt", uuid::Uuid::new_v4()),
+            source: Source::Text {
+                body: "MegaRiver live test. ".repeat(20_000),
+            },
+            public_link: true,
+            previews: false,
+            delete_source: false,
+            batch: uuid::Uuid::new_v4(),
+        };
+        let item = upload_item(spec.clone());
+        let (id, control) = (item.id, item.control.clone());
+        core.store.write().unwrap().items.push(item);
+        let end = run_upload(core.clone(), UploadJob { id, spec, control }).await;
+        println!("{end:?}");
+        assert!(matches!(end, End::Done(_)));
+        let (link, remote) = {
+            let store = core.store.read().unwrap();
+            let i = store.get(id).unwrap();
+            (i.public_link.clone().unwrap(), i.remote.clone().unwrap())
+        };
+        let api = core.api(crate::config::ProxyScope::Downloads).unwrap();
+        let files = super::resolve_link(&api, &link).await.unwrap();
+        assert_eq!(files[0].size, 420_000);
+        let open = core.open_account(&email, None).await.unwrap();
+        open.session.delete(&open.drive, &remote).await.unwrap();
+        core.close_account(&email, true).await;
     }
 }

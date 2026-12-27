@@ -28,6 +28,9 @@ pub enum IconKind {
     MoveTop,
     MoveBottom,
     Retry,
+    History,
+    Accounts,
+    Reconnect,
 }
 
 /// Paints crisp geometric vector icons directly in egui at any DPI with consistent stroke weight.
@@ -368,6 +371,40 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 ],
                 stroke,
             ));
+        }
+        IconKind::History => {
+            painter.circle_stroke(c, r * 0.95, stroke);
+            painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.6)], stroke);
+            painter.line_segment([c, Pos2::new(c.x + r * 0.45, c.y + r * 0.2)], stroke);
+        }
+        IconKind::Accounts => {
+            painter.circle_stroke(Pos2::new(c.x, c.y - r * 0.45), r * 0.42, stroke);
+            let shoulders: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 + i as f32 / 12.0);
+                    Pos2::new(c.x + r * 0.85 * a.cos(), c.y + r * 0.95 + r * 0.8 * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(shoulders, stroke));
+        }
+        IconKind::Reconnect => {
+            // Two plugs pulled apart: the connection is dropped and made again.
+            for side in [-1.0, 1.0] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + side * r, c.y),
+                        Pos2::new(c.x + side * r * 0.45, c.y),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + side * r * 0.4, c.y - r * 0.55),
+                        Pos2::new(c.x + side * r * 0.4, c.y + r * 0.55),
+                    ],
+                    stroke,
+                );
+            }
         }
         IconKind::Retry => {
             // Clockwise refresh arrow: an arc open at the top right, arrowhead at its end

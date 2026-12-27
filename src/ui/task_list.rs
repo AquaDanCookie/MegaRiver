@@ -1,3 +1,4 @@
+use crate::services::quota::now;
 use crate::transfer::{
     format_bytes, format_eta, format_speed, TransferItem, TransferKind, TransferStatus,
     TransferStore,
@@ -5,24 +6,39 @@ use crate::transfer::{
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::sidebar::NavView;
 use crate::ui::theme::{blend, ThemeTokens};
+use crate::ui::widgets::{clock, count, danger_button, primary_button, remaining, tag};
 use crate::ui::FieldExt;
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, UiBuilder, Vec2};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, PartialEq)]
 pub enum TaskAction {
     OpenAddDownload,
     OpenAddUpload,
-    OpenStreamDialog,
     TogglePause(Uuid),
+    /// Start a held transfer, or let a waiting one try now.
+    Start(Uuid),
+    Hold(Uuid),
+    StartAllHeld,
+    /// Lift the wait for MEGA's quota and try again.
+    RetryQuota,
+    Reconnect(Uuid),
+    ReconnectAll,
     Retry(Uuid),
     MoveUp(Uuid),
     MoveDown(Uuid),
     MoveToTop(Uuid),
     MoveToBottom(Uuid),
+    MoveBefore(Uuid, Uuid),
     /// Stop the transfer and take it off the list.
     Cancel(Uuid),
     Remove(Uuid),
     OpenFolder(Uuid),
+    CopyLink(Uuid),
+    CopyAllLinks,
+    CopyVideoDetails(Uuid),
+    ShowInAccount(Uuid),
+    DeleteFromMega(Uuid),
     Select(Uuid),
     PauseAll,
     ResumeAll,
@@ -49,19 +65,24 @@ struct HeaderButton {
     tip: &'static str,
     style: HeaderStyle,
     enabled: bool,
-    action: fn() -> TaskAction,
+    action: TaskAction,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the page shows besides the list itself.
+#[derive(Default)]
+pub struct WorkspaceStatus {
+    pub clipboard_monitor: bool,
+    /// When MEGA's quota for direct downloads is expected back.
+    pub quota_until: Option<i64>,
+}
+
 pub fn show_task_workspace(
     ui: &mut egui::Ui,
     view: NavView,
     store: &TransferStore,
     search_query: &mut String,
     selected_id: Option<Uuid>,
-    resolving_count: usize,
-    clipboard_monitor: bool,
-    banner_error: Option<&str>,
+    status: &WorkspaceStatus,
     tokens: &ThemeTokens,
 ) -> Vec<TaskAction> {
     let mut actions = Vec::new();
@@ -69,80 +90,78 @@ pub fn show_task_workspace(
     let heading = match view {
         NavView::Active => "Active Transfers",
         NavView::Completed => "Completed",
-        NavView::AllTransfers => "All Transfers",
         NavView::Uploads => "Uploads",
-        NavView::Streams => "Media Streams",
-        _ => "Transfers",
+        _ => "All Transfers",
     };
-    let unfinished = store.items.iter().filter(|i| i.status.is_active()).count();
-    let any_running = store
-        .items
-        .iter()
-        .any(|i| i.status == TransferStatus::Running);
-    let any_paused = store
-        .items
-        .iter()
-        .any(|i| i.status == TransferStatus::Paused);
-    let any_finished = store.items.iter().any(|i| !i.status.is_active());
+    let any = |f: fn(&TransferItem) -> bool| store.items.iter().any(f);
+    let running = |i: &TransferItem| i.status == TransferStatus::Running;
 
     // Left to right. Cancel All sits at the far right.
+    let clipboard = status.clipboard_monitor;
     let buttons = [
         HeaderButton {
-            label: if clipboard_monitor {
+            label: if clipboard {
                 "Clipboard: On"
             } else {
                 "Clipboard: Off"
             },
             tip: "Watch the clipboard for MEGA and MegaCrypter links",
-            style: if clipboard_monitor {
+            style: if clipboard {
                 HeaderStyle::On
             } else {
                 HeaderStyle::Plain
             },
             enabled: true,
-            action: || TaskAction::ToggleClipboardMonitor,
+            action: TaskAction::ToggleClipboardMonitor,
         },
         HeaderButton {
             label: "Pause All",
             tip: "Pause every running transfer",
             style: HeaderStyle::Plain,
-            enabled: any_running,
-            action: || TaskAction::PauseAll,
+            enabled: any(running),
+            action: TaskAction::PauseAll,
         },
         HeaderButton {
             label: "Resume All",
             tip: "Resume every paused transfer",
             style: HeaderStyle::Plain,
-            enabled: any_paused,
-            action: || TaskAction::ResumeAll,
+            enabled: any(|i| i.status == TransferStatus::Paused),
+            action: TaskAction::ResumeAll,
+        },
+        HeaderButton {
+            label: "Reconnect",
+            tip: "Give every running transfer new connections. Finished blocks are kept.",
+            style: HeaderStyle::Plain,
+            enabled: any(running),
+            action: TaskAction::ReconnectAll,
+        },
+        HeaderButton {
+            label: "Copy Links",
+            tip: "Copy the links of every transfer in the list, without duplicates",
+            style: HeaderStyle::Plain,
+            enabled: any(|i| copyable_link(i).is_some()),
+            action: TaskAction::CopyAllLinks,
         },
         HeaderButton {
             label: "Clear Finished",
-            tip: "Remove completed, failed and cancelled transfers from the list. Files stay on disk.",
+            tip: "Take completed, failed and cancelled transfers off the list. Files and history stay.",
             style: HeaderStyle::Plain,
-            enabled: any_finished,
-            action: || TaskAction::ClearFinished,
+            enabled: any(|i| !i.status.is_active()),
+            action: TaskAction::ClearFinished,
         },
         HeaderButton {
-            label: "Upload File",
-            tip: "Upload a file to your MEGA account",
+            label: "New Upload",
+            tip: "Upload files, folders or public links to a MEGA account (Ctrl+U)",
             style: HeaderStyle::Plain,
             enabled: true,
-            action: || TaskAction::OpenAddUpload,
-        },
-        HeaderButton {
-            label: "Stream URL",
-            tip: "Play a MEGA video or audio file in a media player without downloading it",
-            style: HeaderStyle::Plain,
-            enabled: true,
-            action: || TaskAction::OpenStreamDialog,
+            action: TaskAction::OpenAddUpload,
         },
         HeaderButton {
             label: "Cancel All",
             tip: "Stop every unfinished transfer and remove it from the list. Asks first.",
             style: HeaderStyle::Danger,
-            enabled: unfinished > 0,
-            action: || TaskAction::RequestCancelAll,
+            enabled: any(|i| i.status.is_active()),
+            action: TaskAction::RequestCancelAll,
         },
     ];
 
@@ -171,7 +190,7 @@ pub fn show_task_workspace(
             };
             for b in shown {
                 if header_button(ui, b, tokens) {
-                    actions.push((b.action)());
+                    actions.push(b.action.clone());
                 }
             }
         });
@@ -181,7 +200,7 @@ pub fn show_task_workspace(
         ui.horizontal_wrapped(|ui| {
             for b in others {
                 if header_button(ui, b, tokens) {
-                    actions.push((b.action)());
+                    actions.push(b.action.clone());
                 }
             }
         });
@@ -189,7 +208,6 @@ pub fn show_task_workspace(
 
     ui.add_space(10.0);
 
-    // Search filter input
     ui.horizontal(|ui| {
         let search_resp = ui.add(
             egui::TextEdit::singleline(search_query)
@@ -203,28 +221,33 @@ pub fn show_task_workspace(
         if !search_query.is_empty() && ui.button("Clear").clicked() {
             search_query.clear();
         }
-
-        if resolving_count > 0 {
-            ui.add_space(8.0);
-            ui.spinner();
-            ui.label(
-                RichText::new(format!("Resolving {resolving_count} link(s)..."))
-                    .size(12.5)
-                    .color(tokens.text_secondary),
-            );
-        }
     });
 
-    if let Some(err) = banner_error {
-        ui.add_space(8.0);
-        egui::Frame::NONE
-            .fill(blend(tokens.surface, tokens.danger, 0.12))
-            .stroke(Stroke::new(1.0_f32, tokens.danger))
-            .corner_radius(CornerRadius::same(tokens.control_radius as u8))
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                ui.label(RichText::new(err).size(13.0).color(tokens.text_primary));
-            });
+    if let Some(until) = status.quota_until {
+        let text = format!(
+            "MEGA's free transfer quota is used up. Downloads try again at {} (in {}).",
+            clock(until),
+            remaining(until)
+        );
+        if banner(ui, tokens, tokens.warning, &text, Some("Retry Now")) {
+            actions.push(TaskAction::RetryQuota);
+        }
+    }
+    let held = store
+        .items
+        .iter()
+        .filter(|i| i.held && i.status == TransferStatus::Queued)
+        .count();
+    if held > 0 {
+        let verb = if held == 1 { "is" } else { "are" };
+        let text = format!(
+            "{} {verb} on hold until you start {}.",
+            count(held, "transfer"),
+            if held == 1 { "it" } else { "them" }
+        );
+        if banner(ui, tokens, tokens.border, &text, Some("Start All")) {
+            actions.push(TaskAction::StartAllHeld);
+        }
     }
 
     ui.add_space(12.0);
@@ -237,17 +260,13 @@ pub fn show_task_workspace(
             .filter(|item| match view {
                 NavView::Active => item.status.is_active(),
                 NavView::Completed => item.status == TransferStatus::Completed,
-                NavView::AllTransfers => true,
                 NavView::Uploads => item.kind == TransferKind::Upload,
-                NavView::Streams => item.kind == TransferKind::Stream,
                 _ => true,
             })
             .filter(|item| {
                 query_lower.is_empty()
                     || item.name.to_ascii_lowercase().contains(&query_lower)
-                    || item
-                        .status
-                        .label()
+                    || status_label(item)
                         .to_ascii_lowercase()
                         .contains(&query_lower)
             }),
@@ -258,7 +277,6 @@ pub fn show_task_workspace(
         return actions;
     }
 
-    let queue_ends = store.queue_ends(TransferKind::Download);
     // Every card has the same height, so only the visible ones are laid out. That keeps
     // a queue of thousands of files as fast as a short one.
     let height_id = egui::Id::new("task_card_height");
@@ -272,7 +290,8 @@ pub fn show_task_workspace(
         .show_rows(ui, card_h, filtered.len(), |ui, range| {
             for item in &filtered[range] {
                 let is_selected = selected_id == Some(item.id);
-                let h = show_task_card(ui, item, is_selected, queue_ends, tokens, &mut actions);
+                let ends = store.queue_ends(item.kind);
+                let h = show_task_card(ui, item, is_selected, ends, tokens, &mut actions);
                 if (h - card_h).abs() > 0.5 {
                     ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
                     ui.ctx().request_repaint();
@@ -281,6 +300,76 @@ pub fn show_task_workspace(
         });
 
     actions
+}
+
+/// The link worth copying for a transfer: an upload's public link or a download's original.
+pub fn copyable_link(item: &TransferItem) -> Option<String> {
+    let link = match item.kind {
+        TransferKind::Upload => item.public_link.clone()?,
+        TransferKind::Download => {
+            let link = &item.file.as_ref()?.source_link;
+            if link.is_empty() {
+                return None;
+            }
+            link.clone()
+        }
+    };
+    let prefix = crate::services::history::label_prefix(&item.labels);
+    Some(format!("{prefix}{link}"))
+}
+
+/// Status text on a card. Queued transfers say why they aren't starting.
+pub fn status_label(item: &TransferItem) -> &'static str {
+    match &item.status {
+        TransferStatus::Queued if item.held => "On hold",
+        TransferStatus::Queued if is_waiting(item) => "Waiting",
+        s => s.label(),
+    }
+}
+
+fn is_waiting(item: &TransferItem) -> bool {
+    item.wait.as_ref().is_some_and(|w| w.until > now())
+}
+
+/// Message across the page with an optional button. Returns true when it is clicked.
+pub fn banner(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    color: Color32,
+    text: &str,
+    button: Option<&str>,
+) -> bool {
+    ui.add_space(8.0);
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(blend(tokens.surface, color, 0.12))
+        .stroke(Stroke::new(1.0_f32, color))
+        .corner_radius(CornerRadius::same(tokens.control_radius as u8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let gap = ui.spacing().item_spacing.x;
+            let button_w = button.map_or(0.0, |label| {
+                text_width(ui, label, font) + 2.0 * ui.spacing().button_padding.x + gap + 2.0
+            });
+            let text_w = (ui.available_width() - button_w).max(80.0);
+            let galley = ui.fonts(|f| {
+                let font = egui::FontId::proportional(13.0);
+                f.layout(text.to_owned(), font, tokens.text_primary, text_w)
+            });
+            ui.horizontal(|ui| {
+                let down = egui::Layout::top_down(egui::Align::Min);
+                let size = egui::vec2(text_w, galley.size().y);
+                ui.allocate_ui_with_layout(size, down, |ui| {
+                    ui.set_width(text_w);
+                    ui.label(galley);
+                });
+                if let Some(label) = button {
+                    clicked = ui.button(label).clicked();
+                }
+            });
+        });
+    clicked
 }
 
 /// List order: completed transfers first, like MegaBasterd, then everything else in queue
@@ -305,17 +394,13 @@ fn header_button_width(ui: &egui::Ui, label: &str) -> f32 {
 }
 
 fn header_button(ui: &mut egui::Ui, b: &HeaderButton, tokens: &ThemeTokens) -> bool {
-    let radius = CornerRadius::same(tokens.control_radius as u8);
-    let btn = match b.style {
-        HeaderStyle::Plain => egui::Button::new(b.label),
-        HeaderStyle::On => egui::Button::new(RichText::new(b.label).color(tokens.accent_fg))
-            .fill(tokens.accent)
-            .corner_radius(radius),
-        HeaderStyle::Danger => egui::Button::new(RichText::new(b.label).color(tokens.danger))
-            .stroke(Stroke::new(1.0_f32, tokens.danger))
-            .corner_radius(radius),
-    };
-    let resp = ui.add_enabled(b.enabled, btn);
+    let resp = ui
+        .add_enabled_ui(b.enabled, |ui| match b.style {
+            HeaderStyle::Plain => ui.button(b.label),
+            HeaderStyle::On => ui.add(primary_button(tokens, b.label)),
+            HeaderStyle::Danger => ui.add(danger_button(tokens, b.label)),
+        })
+        .inner;
     let resp = if b.enabled {
         resp.on_hover_text(b.tip)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -337,29 +422,29 @@ fn show_empty_state(
         let (title, subtitle, cta) = if has_search_filter {
             (
                 "No matching transfers",
-                "Clear the search filter to see all transfers in this view.",
+                "Clear the filter to see everything in this view.",
                 None,
             )
         } else {
             match view {
                 NavView::Uploads => (
                     "No uploads queued",
-                    "Choose a local file to encrypt and upload to your MEGA account.",
-                    Some(("Upload File", TaskAction::OpenAddUpload)),
-                ),
-                NavView::Streams => (
-                    "No active media streams",
-                    "Paste a MEGA video or audio link to stream directly in VLC or mpv.",
-                    Some(("Start MEGA Stream", TaskAction::OpenStreamDialog)),
+                    "Pick files or folders in New Upload and choose an account for them.",
+                    Some(("New Upload", TaskAction::OpenAddUpload)),
                 ),
                 NavView::Completed => (
-                    "No completed transfers yet",
-                    "Finished downloads and uploads will appear here once complete.",
+                    "No completed transfers",
+                    "Finished downloads and uploads show up here. Older ones are in History.",
                     None,
+                ),
+                NavView::Active => (
+                    "Nothing in progress",
+                    "Paste MEGA or MegaCrypter links, or open a DLC file.",
+                    Some(("Add MEGA Link", TaskAction::OpenAddDownload)),
                 ),
                 _ => (
                     "No transfers yet",
-                    "Paste a MEGA, MegaCrypter, or DLC link to start a multi-slot download.",
+                    "Paste MEGA or MegaCrypter links, or open a DLC file.",
                     Some(("Add MEGA Link", TaskAction::OpenAddDownload)),
                 ),
             }
@@ -379,10 +464,10 @@ fn show_empty_state(
         );
         if let Some((label, action)) = cta {
             ui.add_space(14.0);
-            let btn = egui::Button::new(RichText::new(label).size(13.5).color(tokens.accent_fg))
-                .fill(tokens.accent)
-                .corner_radius(CornerRadius::same(tokens.control_radius as u8));
-            if ui.add_sized([164.0, 34.0], btn).clicked() {
+            if ui
+                .add_sized([164.0, 34.0], primary_button(tokens, label))
+                .clicked()
+            {
                 actions.push(action);
             }
         }
@@ -398,143 +483,253 @@ fn show_task_card(
     tokens: &ThemeTokens,
     actions: &mut Vec<TaskAction>,
 ) -> f32 {
+    let queued = item.status == TransferStatus::Queued;
+    // Queued cards can be dragged to a new place in the queue.
+    let sense = if queued {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
     // The card's click area is registered before its contents, so the buttons inside sit
     // on top of it and get their own hover and clicks.
-    let scope = ui.scope_builder(
-        UiBuilder::new().id_salt(item.id).sense(Sense::click()),
-        |ui| {
-            let card_hovered = ui.response().contains_pointer();
-            let fill = if selected {
-                tokens.surface_selected
-            } else {
-                tokens.surface
-            };
-            let border = if selected {
-                Stroke::new(1.25_f32, tokens.accent_text)
-            } else if card_hovered {
-                Stroke::new(1.0_f32, blend(tokens.border, tokens.text_secondary, 0.5))
-            } else {
-                Stroke::new(1.0_f32, tokens.border)
-            };
+    let scope = ui.scope_builder(UiBuilder::new().id_salt(item.id).sense(sense), |ui| {
+        let card_hovered = ui.response().contains_pointer();
+        let fill = if selected && card_hovered {
+            tokens.selected_hover()
+        } else if selected {
+            tokens.surface_selected
+        } else {
+            tokens.surface
+        };
+        let border = if selected {
+            Stroke::new(1.25_f32, tokens.accent_text)
+        } else if card_hovered {
+            Stroke::new(1.0_f32, blend(tokens.border, tokens.text_secondary, 0.5))
+        } else {
+            Stroke::new(1.0_f32, tokens.border)
+        };
 
-            egui::Frame::NONE
-                .fill(fill)
-                .stroke(border)
-                .corner_radius(CornerRadius::same(tokens.card_radius as u8))
-                .inner_margin(Margin::same(tokens.row_padding as i8))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(ROW_BTN);
-                        let kind_icon = match item.kind {
-                            TransferKind::Download => IconKind::Download,
-                            TransferKind::Upload => IconKind::Upload,
-                            TransferKind::Stream => IconKind::Stream,
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(border)
+            .corner_radius(CornerRadius::same(tokens.card_radius as u8))
+            .inner_margin(Margin::same(tokens.row_padding as i8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ROW_BTN);
+                    let kind_icon = match item.kind {
+                        TransferKind::Download => IconKind::Download,
+                        TransferKind::Upload => IconKind::Upload,
+                    };
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_rect, kind_icon, tokens.accent_text);
+                    ui.add_space(4.0);
+
+                    // Buttons and status from the right first; the name gets what is
+                    // left and is cut short with "..." instead of running under them.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        card_buttons(ui, item, fill, (first_queued, last_queued), tokens, actions);
+                        ui.add_space(8.0);
+                        let status_color = match &item.status {
+                            TransferStatus::Completed => tokens.success,
+                            TransferStatus::Failed(_) => tokens.danger,
+                            TransferStatus::Paused => tokens.warning,
+                            TransferStatus::Running => tokens.accent_text,
+                            TransferStatus::Queued if is_waiting(item) => tokens.warning,
+                            _ => tokens.text_secondary,
                         };
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        paint_icon(ui.painter(), icon_rect, kind_icon, tokens.accent_text);
-                        ui.add_space(4.0);
-
-                        // Buttons and status from the right first; the name gets what is
-                        // left and is cut short with "..." instead of running under them.
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            card_buttons(
-                                ui,
-                                item,
-                                fill,
-                                (first_queued, last_queued),
-                                tokens,
-                                actions,
-                            );
-                            ui.add_space(8.0);
-                            let status_color = match &item.status {
-                                TransferStatus::Completed => tokens.success,
-                                TransferStatus::Failed(_) => tokens.danger,
-                                TransferStatus::Paused => tokens.warning,
-                                TransferStatus::Running => tokens.accent_text,
-                                _ => tokens.text_secondary,
-                            };
-                            ui.label(
-                                RichText::new(item.status.label())
-                                    .size(12.0)
-                                    .strong()
-                                    .color(status_color),
-                            );
-                            ui.add_space(10.0);
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&item.name)
-                                                .size(14.0)
-                                                .strong()
-                                                .color(tokens.text_primary),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                },
-                            );
-                        });
-                    });
-
-                    ui.add_space(8.0);
-                    progress_bar(ui, item, tokens);
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        let pct = item.progress() * 100.0;
-                        let small =
-                            |t: String| RichText::new(t).size(12.0).color(tokens.text_secondary);
-                        ui.label(small(format!(
-                            "{} / {} ({pct:.1}%)",
-                            format_bytes(item.completed_bytes),
-                            format_bytes(item.total_bytes)
-                        )));
-                        if item.active_slots > 0 {
-                            ui.label(small(format!("{} slots", item.active_slots)));
-                        }
-                        if let Some(ref proxy) = item.active_proxy {
-                            ui.label(small(format!("Proxy: {proxy}")));
-                        }
-                        ui.add_space(12.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if item.status == TransferStatus::Running {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  ETA {}",
-                                        format_speed(item.speed_bps),
-                                        format_eta(item.eta_seconds())
-                                    ))
-                                    .size(12.0)
-                                    .color(tokens.text_primary),
-                                );
-                            } else if let TransferStatus::Failed(ref err) = item.status {
-                                // Long errors are cut short; hovering shows the whole text.
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(err).size(12.0).color(tokens.danger),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
+                        ui.label(
+                            RichText::new(status_label(item))
+                                .size(12.0)
+                                .strong()
+                                .color(status_color),
+                        );
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            for label in &item.labels {
+                                tag(ui, tokens, label);
+                                ui.add_space(4.0);
                             }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.name)
+                                        .size(14.0)
+                                        .strong()
+                                        .color(tokens.text_primary),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
                         });
                     });
                 });
-        },
-    );
+
+                ui.add_space(8.0);
+                progress_bar(ui, item, tokens);
+                ui.add_space(8.0);
+                card_details(ui, item, tokens);
+            });
+    });
     let resp = scope.response;
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            &item.name,
+        )
+    });
     if resp.clicked() {
         actions.push(TaskAction::Select(item.id));
     }
+    if queued {
+        if resp.dragged() {
+            resp.dnd_set_drag_payload(item.id);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if resp
+            .dnd_hover_payload::<Uuid>()
+            .is_some_and(|p| *p != item.id)
+        {
+            ui.painter().hline(
+                resp.rect.x_range(),
+                resp.rect.top() - tokens.item_spacing / 2.0,
+                Stroke::new(2.0_f32, tokens.accent_text),
+            );
+        }
+        if let Some(dropped) = resp.dnd_release_payload::<Uuid>() {
+            if *dropped != item.id {
+                actions.push(TaskAction::MoveBefore(*dropped, item.id));
+            }
+        }
+    }
+    resp.context_menu(|ui| {
+        for (label, action, danger) in menu_actions(item) {
+            let text = RichText::new(label);
+            let text = if danger {
+                text.color(tokens.danger)
+            } else {
+                text
+            };
+            if ui.button(text).clicked() {
+                actions.push(action);
+                ui.close_menu();
+            }
+        }
+    });
     #[cfg(test)]
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(("task_card", item.id)), resp.rect));
     resp.rect.height()
+}
+
+/// Bottom line of a card: size and connections on the left, speed or reason on the right.
+fn card_details(ui: &mut egui::Ui, item: &TransferItem, tokens: &ThemeTokens) {
+    ui.horizontal(|ui| {
+        let small = |t: String| RichText::new(t).size(12.0).color(tokens.text_secondary);
+        ui.label(small(format!(
+            "{} / {} ({:.1}%)",
+            format_bytes(item.completed_bytes),
+            format_bytes(item.total_bytes),
+            item.progress() * 100.0
+        )));
+        if item.status == TransferStatus::Running {
+            if item.active_slots > 0 {
+                ui.label(small(count(item.active_slots, "connection")));
+            }
+            if let Some(proxy) = &item.active_proxy {
+                ui.label(small(format!("Proxy: {proxy}")));
+            }
+        }
+        if let Some(u) = &item.upload {
+            ui.label(small(format!("To {}", u.account)));
+        }
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (text, color) = match (&item.status, &item.wait) {
+                (TransferStatus::Running, _) => (
+                    format!(
+                        "{}  ETA {}",
+                        format_speed(item.speed_bps),
+                        format_eta(item.eta_seconds())
+                    ),
+                    tokens.text_primary,
+                ),
+                (TransferStatus::Failed(err), _) => (err.clone(), tokens.danger),
+                (TransferStatus::Queued, Some(w)) if w.until > now() => (
+                    format!("{}. Next try in {}", w.reason, remaining(w.until)),
+                    tokens.text_secondary,
+                ),
+                _ => return,
+            };
+            // Long reasons are cut short; hovering shows the whole text.
+            ui.add(
+                egui::Label::new(RichText::new(text).size(12.0).color(color))
+                    .truncate()
+                    .selectable(false),
+            );
+        });
+    });
+}
+
+/// Every action that applies to a transfer. The context menu and the details panel both
+/// use this, so nothing is reachable by mouse only.
+pub fn menu_actions(item: &TransferItem) -> Vec<(&'static str, TaskAction, bool)> {
+    let id = item.id;
+    let mut out = Vec::new();
+    let mut add = |label, action, danger| out.push((label, action, danger));
+    let download = item.kind == TransferKind::Download;
+    match &item.status {
+        TransferStatus::Queued if item.held => add("Start", TaskAction::Start(id), false),
+        TransferStatus::Queued => {
+            if item.wait.is_some() {
+                add("Try now", TaskAction::Start(id), false);
+            }
+            add("Hold", TaskAction::Hold(id), false);
+        }
+        TransferStatus::Running => {
+            add("Pause", TaskAction::TogglePause(id), false);
+            add("Reconnect", TaskAction::Reconnect(id), false);
+        }
+        TransferStatus::Paused => add("Resume", TaskAction::TogglePause(id), false),
+        TransferStatus::Failed(_) | TransferStatus::Cancelled => {
+            add("Retry", TaskAction::Retry(id), false)
+        }
+        TransferStatus::Completed => {}
+    }
+    if copyable_link(item).is_some() {
+        let label = if download {
+            "Copy original link"
+        } else {
+            "Copy public link"
+        };
+        add(label, TaskAction::CopyLink(id), false);
+    }
+    if item.report.is_some() {
+        add(
+            "Copy video details",
+            TaskAction::CopyVideoDetails(id),
+            false,
+        );
+    }
+    let account = item.upload.as_ref().map(|u| &u.account);
+    if account.is_some() {
+        add("Show in Accounts", TaskAction::ShowInAccount(id), false);
+    }
+    if download || !item.target_path.as_os_str().is_empty() {
+        add("Open folder", TaskAction::OpenFolder(id), false);
+    }
+    if item.remote.is_some() && item.status == TransferStatus::Completed {
+        add("Delete from MEGA", TaskAction::DeleteFromMega(id), true);
+    }
+    if item.status.is_active() {
+        add("Cancel", TaskAction::Cancel(id), true);
+    } else {
+        add("Remove from the list", TaskAction::Remove(id), false);
+    }
+    out
 }
 
 fn progress_bar(ui: &mut egui::Ui, item: &TransferItem, tokens: &ThemeTokens) {
@@ -568,99 +763,93 @@ fn card_buttons(
     actions: &mut Vec<TaskAction>,
 ) {
     let id = item.id;
-    let btn = |ui: &mut egui::Ui, icon: IconKind, tip: &str, enabled: bool, danger: bool| {
-        row_button(ui, (id, icon), tip, enabled, danger, card_fill, tokens)
+    let mut btn = |icon: IconKind, tip: &str, enabled: bool, action: TaskAction| {
+        let danger = icon == IconKind::Trash;
+        if row_button(ui, (id, icon), tip, enabled, danger, card_fill, tokens) {
+            actions.push(action);
+        }
     };
 
-    let (remove_tip, remove_action) = if item.status.is_active() {
-        ("Cancel and remove from the list", TaskAction::Cancel(id))
+    if item.status.is_active() {
+        btn(
+            IconKind::Trash,
+            "Cancel and take off the list. It stays in History.",
+            true,
+            TaskAction::Cancel(id),
+        );
     } else {
-        (
+        btn(
+            IconKind::Trash,
             "Remove from the list (the file stays on disk)",
+            true,
             TaskAction::Remove(id),
-        )
-    };
-    if btn(ui, IconKind::Trash, remove_tip, true, true) {
-        actions.push(remove_action);
+        );
     }
 
     let is_download = item.kind == TransferKind::Download;
     if is_download && item.status != TransferStatus::Queued {
-        if btn(
-            ui,
+        btn(
             IconKind::Folder,
             "Open the folder this file is saved in",
             true,
-            false,
-        ) {
-            actions.push(TaskAction::OpenFolder(id));
-        }
+            TaskAction::OpenFolder(id),
+        );
     }
 
     match &item.status {
-        TransferStatus::Running | TransferStatus::Paused => {
-            let (icon, tip) = if item.status == TransferStatus::Paused {
-                (IconKind::Play, "Resume")
-            } else {
-                (IconKind::Pause, "Pause")
-            };
-            if btn(ui, icon, tip, true, false) {
-                actions.push(TaskAction::TogglePause(id));
-            }
-        }
-        TransferStatus::Failed(_) | TransferStatus::Cancelled if is_download => {
-            if btn(
-                ui,
-                IconKind::Retry,
-                "Retry: download this file again",
+        TransferStatus::Running => {
+            btn(IconKind::Pause, "Pause", true, TaskAction::TogglePause(id));
+            btn(
+                IconKind::Reconnect,
+                "Reconnect: drop the connections and continue from the last finished block",
                 true,
-                false,
-            ) {
-                actions.push(TaskAction::Retry(id));
-            }
+                TaskAction::Reconnect(id),
+            );
         }
-        TransferStatus::Queued if is_download => {
-            // Queue order decides what downloads next. Greyed out at the ends of the queue.
+        TransferStatus::Paused => {
+            btn(IconKind::Play, "Resume", true, TaskAction::TogglePause(id));
+        }
+        TransferStatus::Failed(_) | TransferStatus::Cancelled => {
+            btn(
+                IconKind::Retry,
+                "Retry: continue with the blocks already finished",
+                true,
+                TaskAction::Retry(id),
+            );
+        }
+        TransferStatus::Queued => {
+            // Queue order decides what runs next. Greyed out at the ends of the queue.
             let not_last = last_queued != Some(id);
             let not_first = first_queued != Some(id);
-            if btn(
-                ui,
+            btn(
                 IconKind::MoveBottom,
                 "Move to the bottom of the queue",
                 not_last,
-                false,
-            ) {
-                actions.push(TaskAction::MoveToBottom(id));
-            }
-            if btn(
-                ui,
+                TaskAction::MoveToBottom(id),
+            );
+            btn(
                 IconKind::ChevronDown,
-                "Move down: download later",
+                "Move down: start later",
                 not_last,
-                false,
-            ) {
-                actions.push(TaskAction::MoveDown(id));
-            }
-            if btn(
-                ui,
+                TaskAction::MoveDown(id),
+            );
+            btn(
                 IconKind::ChevronUp,
-                "Move up: download sooner",
+                "Move up: start sooner",
                 not_first,
-                false,
-            ) {
-                actions.push(TaskAction::MoveUp(id));
-            }
-            if btn(
-                ui,
+                TaskAction::MoveUp(id),
+            );
+            btn(
                 IconKind::MoveTop,
-                "Move to the top of the queue: download next",
+                "Move to the top of the queue: start next",
                 not_first,
-                false,
-            ) {
-                actions.push(TaskAction::MoveToTop(id));
+                TaskAction::MoveToTop(id),
+            );
+            if item.held {
+                btn(IconKind::Play, "Start", true, TaskAction::Start(id));
             }
         }
-        _ => {}
+        TransferStatus::Completed => {}
     }
 }
 
@@ -677,6 +866,7 @@ fn row_button(
 ) -> bool {
     // Disabled buttons still take the click, so it doesn't fall through and select the card.
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(ROW_BTN), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
     let radius = CornerRadius::same(tokens.control_radius.min(8.0) as u8);
     let hovered = enabled && resp.hovered();
     if hovered {
@@ -711,6 +901,14 @@ fn row_button(
     ui.ctx()
         .data_mut(|d| d.insert_temp(egui::Id::new(("row_button", key)), rect));
 
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.5_f32, tokens.accent_text),
+            egui::StrokeKind::Inside,
+        );
+    }
     let resp = resp.on_hover_text(tooltip);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -783,9 +981,7 @@ mod tests {
                         &self.store,
                         &mut q,
                         None,
-                        0,
-                        false,
-                        None,
+                        &WorkspaceStatus::default(),
                         &tokens,
                     );
                 });
@@ -817,6 +1013,32 @@ mod tests {
             walk(&c.shape, c.clip_rect, &mut v);
         }
         v
+    }
+
+    #[test]
+    fn a_banner_is_only_as_tall_as_its_text() {
+        let tokens = ThemeTokens::from_customization(&Default::default());
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let long = "A long message that wraps. ".repeat(8);
+        for (text, max) in [("Short", 60.0), (long.as_str(), 100.0)] {
+            let mut height = 0.0;
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().top();
+                    banner(ui, &tokens, tokens.warning, text, Some("Unlock"));
+                    height = ui.cursor().top() - top;
+                    assert!(ui.min_rect().right() <= 700.0);
+                });
+            });
+            assert!(height > 20.0 && height < max, "{height}");
+        }
     }
 
     #[test]
@@ -897,6 +1119,44 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_queued_card_moves_it_and_the_menu_matches_the_state() {
+        use TransferStatus::*;
+        let items = vec![item("a", Queued), item("b", Queued), item("c", Queued)];
+        let (a, c) = (items[0].id, items[2].id);
+        let mut h = Harness::new(1000.0, items);
+        for _ in 0..3 {
+            h.frame(NavView::Active, vec![]);
+        }
+        let grab = |h: &Harness, id| {
+            let r = h.rect(("task_card", id));
+            Pos2::new(r.center().x, r.bottom() - 8.0)
+        };
+        let (from, to) = (grab(&h, c), grab(&h, a));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        h.frame(NavView::Active, vec![egui::Event::PointerMoved(from)]);
+        h.frame(NavView::Active, vec![button(from, true)]);
+        h.frame(NavView::Active, vec![egui::Event::PointerMoved(to)]);
+        h.frame(NavView::Active, vec![egui::Event::PointerMoved(to)]);
+        let (actions, _) = h.frame(NavView::Active, vec![button(to, false)]);
+        assert_eq!(actions, [TaskAction::MoveBefore(c, a)]);
+
+        let labels = |i: &TransferItem| -> Vec<&str> {
+            menu_actions(i).iter().map(|(l, _, _)| *l).collect()
+        };
+        let mut it = item("x", Queued);
+        assert_eq!(labels(&it), ["Hold", "Open folder", "Cancel"]);
+        it.held = true;
+        assert_eq!((labels(&it)[0], status_label(&it)), ("Start", "On hold"));
+        it.status = Failed("x".into());
+        assert!(labels(&it).contains(&"Retry"));
+    }
+
+    #[test]
     fn first_and_last_queued_cannot_move_further() {
         use TransferStatus::*;
         let items = vec![item("a", Queued), item("b", Queued)];
@@ -970,9 +1230,10 @@ mod tests {
                 "Clipboard: Off",
                 "Pause All",
                 "Resume All",
+                "Reconnect",
+                "Copy Links",
                 "Clear Finished",
-                "Upload File",
-                "Stream URL",
+                "New Upload",
                 "Cancel All",
             ] {
                 let r = find(&|s| s == label);
