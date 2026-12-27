@@ -583,9 +583,10 @@ impl Walk {
     }
 
     fn missing(&self) -> Vec<&String> {
-        // How "Add 1 Account" and "Cancel" read while they are greyed out.
+        // How "Add 1 Account", "Upload" and "Cancel" read while they are greyed out.
         let greyed = [
             "Accounts, import | Button | Add",
+            "New Upload | Button | Preparing",
             "Status | Button | Stopping",
         ];
         let left = self.seen.difference(&self.clicked);
@@ -1357,10 +1358,11 @@ fn uploads(w: &mut Walk) {
     w.pick("Album");
     w.click("Add Folder");
     w.until("both", |w| {
-        w.has("Album") && w.has("clip.mp4") && w.shows("files")
+        w.has("Album") && w.has("clip.mp4") && w.has("Upload")
     });
-    w.click("Create public links");
     w.quiet();
+    w.click("Create public links");
+    assert!(w.shows("Anyone with a link can open that item."));
     w.click("Upload");
     w.says("queued");
     w.until("both uploads", |w| {
@@ -2126,7 +2128,12 @@ fn endings(mut w: Walk) -> Walk {
             w.commands.contains(&ViewportCommand::Close)
         });
     };
-    // Two-factor sign-in.
+    // Two-factor sign-in, without a saved session that would skip the question.
+    let core = w.core();
+    for email in core.accounts.emails() {
+        core.accounts.remove(&core.vault, &email);
+    }
+    drop(core);
     w.fake.state.lock().unwrap().mfa = Some("123456".into());
     w.core()
         .accounts
@@ -2218,8 +2225,8 @@ fn endings(mut w: Walk) -> Walk {
     w.until("the refusal", |w| w.shows("Wrong master password"));
     w.fill(0, "master pass");
     w.click("Unlock");
-    w.until("the vault", |w| !w.app.core.vault.is_locked());
-    assert_eq!(w.core().accounts.emails(), [EMAIL]);
+    w.until("the vault", |w| w.app.core.accounts.emails() == [EMAIL]);
+    assert!(!w.core().vault.is_locked());
     let core = w.core();
     w.rt.block_on(core.vault.set_store(KeyStore::Keyring, ""))
         .unwrap();
@@ -2231,8 +2238,8 @@ fn endings(mut w: Walk) -> Walk {
     w.app.errors.clear();
     w.click("Unlock");
     w.click("Try the Keyring Again");
-    w.until("the vault", |w| !w.app.core.vault.is_locked());
-    assert_eq!(w.core().accounts.emails(), [EMAIL]);
+    w.until("the vault", |w| w.app.core.accounts.emails() == [EMAIL]);
+    assert!(!w.core().vault.is_locked());
     // Closing while something is still downloading.
     w.app.cfg.download_speed_limit_kbps = 50;
     w.app.apply_config();

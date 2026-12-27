@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"MRBACK01";
@@ -94,15 +95,22 @@ impl Core {
         new.downloads.watch_enabled = false;
         new.downloads.allow_group_access = false;
 
-        for name in RECORDS {
-            match profile.records.get(name) {
-                Some(v) => self.vault.save(name, v)?,
-                None => self.vault.remove(name),
-            }
-        }
-        profile.config.save()?;
+        // Frozen first, so the regular save can't write over what is being restored.
         self.freeze_state();
-        Ok(())
+        let write = || {
+            for name in RECORDS {
+                match profile.records.get(name) {
+                    Some(v) => self.vault.save(name, v)?,
+                    None => self.vault.remove(name),
+                }
+            }
+            profile.config.save()
+        };
+        let result = write();
+        if result.is_err() {
+            self.loaded.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Deletes local accounts, and with `everything` the whole profile. Files on MEGA and

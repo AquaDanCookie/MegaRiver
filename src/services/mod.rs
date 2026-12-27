@@ -192,7 +192,9 @@ impl Core {
 
     /// Reads everything the vault protects. Runs at startup and again after unlocking.
     pub fn load_vault(self: &Arc<Self>) {
-        if self.vault.is_locked() || self.loaded.swap(true, Ordering::Relaxed) {
+        static LOADING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = LOADING.lock().unwrap();
+        if self.vault.is_locked() || self.loaded.load(Ordering::Relaxed) {
             return;
         }
         self.accounts.load(&self.vault);
@@ -219,6 +221,8 @@ impl Core {
             items.append(&mut store.items);
             store.items = items;
         }
+        // Only now, or a save in between would replace the stored queue with an empty one.
+        self.loaded.store(true, Ordering::Relaxed);
         if old_queue.exists() && self.save_queue().is_ok() {
             let _ = std::fs::remove_file(old_queue);
         }

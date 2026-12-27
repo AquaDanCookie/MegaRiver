@@ -19,6 +19,8 @@ use uuid::Uuid;
 /// Uploaded parts per split original, so it is deleted only once every part is safe.
 type PartCounts = HashMap<String, HashSet<u32>>;
 
+static ENDING: Mutex<()> = Mutex::new(());
+
 /// What finished since the queue was last empty.
 #[derive(Default)]
 struct Run {
@@ -280,6 +282,8 @@ impl Core {
             }
             item
         };
+        // Parts can end at the same moment, and only one of them may see the set complete.
+        let _one_at_a_time = ENDING.lock().unwrap();
         self.history.add(history_entry(&item));
         if item.status == TransferStatus::Completed {
             match (&item.file, &item.upload) {
@@ -653,6 +657,85 @@ mod tests {
         }
         items[3].file = None;
         assert_eq!(pick(&items, &[], 9), ["over", "ready"]);
+    }
+
+    /// Ends every transfer at the same moment, each on its own thread.
+    fn finish_together(core: &Arc<Core>, items: Vec<TransferItem>) {
+        let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
+        core.store.write().unwrap().items.extend(items);
+        let start = std::sync::Barrier::new(ids.len());
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|s| {
+            for id in ids {
+                let (start, runtime) = (&start, &runtime);
+                s.spawn(move || {
+                    let _guard = runtime.enter();
+                    start.wait();
+                    core.finish_transfer(id, End::Done(String::new()));
+                });
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parts_that_end_together_are_all_counted() {
+        let core = Core::for_tests("http://127.0.0.1:1").await;
+        let dir = std::env::temp_dir().join(format!("megariver_together_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..20 {
+            let path = dir.join(format!("up{round}.bin"));
+            std::fs::write(&path, [0; 6]).unwrap();
+            let modified = modified_secs(&std::fs::metadata(&path).unwrap());
+            let batch = Uuid::new_v4();
+            let part = |n: u32| {
+                upload_item(UploadSpec {
+                    account: String::new(),
+                    base: None,
+                    remote_dir: String::new(),
+                    name: format!("part{n}"),
+                    source: Source::File {
+                        path: path.clone(),
+                        offset: n as u64 - 1,
+                        len: 1,
+                        modified,
+                        part: Some((n, 6)),
+                    },
+                    public_link: false,
+                    previews: false,
+                    delete_source: true,
+                    batch,
+                })
+            };
+            finish_together(&core, (1..=5).map(part).collect());
+            assert!(path.exists(), "round {round}: deleted before the last part");
+            finish_together(&core, vec![part(6)]);
+            assert!(!path.exists(), "round {round}: a part was not counted");
+        }
+
+        for round in 0..20 {
+            let part = |n: u32| {
+                let mut item = download(&format!("down{round}.part{n}-4"), TransferStatus::Running);
+                item.target_path = dir.join(&item.name);
+                std::fs::write(&item.target_path, [n as u8]).unwrap();
+                item
+            };
+            finish_together(&core, (1..=4).map(part).collect());
+        }
+        let joins = || {
+            let entries = core.history.entries.read().unwrap();
+            let joins = entries.iter().filter(|e| e.kind == HistoryKind::Join);
+            joins.map(|e| e.outcome).collect::<Vec<_>>()
+        };
+        for _ in 0..500 {
+            if joins().len() >= 20 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(joins(), vec![Outcome::Completed; 20]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
