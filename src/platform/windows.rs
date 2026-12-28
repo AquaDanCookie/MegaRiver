@@ -327,6 +327,29 @@ pub fn program_locations(name: &str) -> Vec<PathBuf> {
     found
 }
 
+/// The hidden stream in which Windows keeps where a file came from.
+fn zone_stream(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(":Zone.Identifier");
+    name.into()
+}
+
+/// Marks a file as coming from the internet, so Windows warns before running it. The link
+/// stays out of the mark, because it holds the key to the file.
+pub fn mark_downloaded(path: &Path) {
+    // Drives without hidden streams, such as FAT32 ones, cannot keep the mark.
+    if let Err(e) = std::fs::write(zone_stream(path), "[ZoneTransfer]\r\nZoneId=3\r\n") {
+        tracing::debug!("Could not mark a download as coming from the internet: {e}");
+    }
+}
+
+/// Marks `to` like a download if one of `from` is marked.
+pub fn keep_download_mark(from: &[PathBuf], to: &Path) {
+    if from.iter().any(|p| zone_stream(p).exists()) {
+        mark_downloaded(to);
+    }
+}
+
 /// Keeps a console window from appearing when a command line program starts.
 pub fn hide_console(command: &mut std::process::Command) {
     command.creation_flags(CREATE_NO_WINDOW);
@@ -345,6 +368,27 @@ mod tests {
         assert_eq!(modified_secs(&file.metadata().unwrap()), 1_700_000_000);
         drop(file);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_download_mark_survives_moves_and_copies() {
+        let dir = std::env::temp_dir().join(format!("megariver_mark_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let [plain, data, moved, copied] =
+            ["plain", "data", "setup.exe", "copy.exe"].map(|n| dir.join(n));
+        std::fs::write(&plain, b"mine").unwrap();
+        std::fs::write(&data, b"theirs").unwrap();
+        mark_downloaded(&data);
+        rename_new(&data, &moved).unwrap();
+        std::fs::copy(&moved, &copied).unwrap();
+        for path in [&moved, &copied] {
+            let mark = std::fs::read_to_string(zone_stream(path)).unwrap();
+            assert_eq!(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+            assert_eq!(std::fs::read(path).unwrap(), b"theirs");
+        }
+        keep_download_mark(std::slice::from_ref(&plain), &plain);
+        assert!(!zone_stream(&plain).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

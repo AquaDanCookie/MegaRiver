@@ -8,8 +8,8 @@ use crate::mega::containers::megacrypter_url;
 use crate::mega::crypto::{apply_file_ctr, chunk_end, chunk_mac, meta_mac};
 use crate::mega::{fetch_download_url, ResolvedMegaFile};
 use crate::platform::{
-    create_hidden_dir, group_can_read, lock_folder, read_exact_at, remove_locked_folder,
-    rename_new, write_all_at, FolderLock,
+    create_hidden_dir, group_can_read, lock_folder, mark_downloaded, read_exact_at,
+    remove_locked_folder, rename_new, write_all_at, FolderLock,
 };
 use crate::proxy::{
     build_download_client, classify_error, display_url, error_chain, short_failure, Outcome,
@@ -488,6 +488,8 @@ fn publish(
     data.sync_all().map_err(fail)?;
     drop(data);
     let source = dir.join("data");
+    // Before it moves, so the file never has its final name without the mark.
+    mark_downloaded(&source);
     for _ in 0..100 {
         let target = unused_path(dest);
         match rename_new(&source, &target) {
@@ -1146,6 +1148,16 @@ mod tests {
         let end = run_download(Arc::clone(&s.core), s.job.clone()).await;
         assert!(matches!(end, End::Done(_)), "{end:?}");
         assert_eq!(std::fs::read(&s.job.dest).unwrap(), s.data);
+        #[cfg(windows)]
+        {
+            let mut mark = s.job.dest.clone().into_os_string();
+            mark.push(":Zone.Identifier");
+            let mark = std::fs::read_to_string(mark).unwrap();
+            assert!(
+                mark.contains("ZoneId=3") && !mark.contains("mega"),
+                "{mark}"
+            );
+        }
         let again = s.fake.state.lock().unwrap().bytes_served - served;
         assert!(
             again > 3_000_000 && again < 4_500_000,

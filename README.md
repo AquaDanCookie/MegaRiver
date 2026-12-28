@@ -95,6 +95,8 @@ It needs 64-bit Windows 10 or 11 and a graphics driver with OpenGL 2.0 or newer.
 
 The program is not signed, so SmartScreen may warn at the first start. Choose **More info**, then **Run anyway**.
 
+Finished downloads are marked as coming from the internet, so Windows can warn before you open a downloaded program. Drives formatted as FAT32 or exFAT cannot keep that mark.
+
 Settings, saved accounts and the queue are in `%APPDATA%\megariver`. To remove MegaRiver, delete its folder and, if you want, that one.
 
 ## Install From Source

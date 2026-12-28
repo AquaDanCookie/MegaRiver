@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.1] (2026-12-28)
+
+### Added
+
+- On Windows, finished downloads are marked as coming from the internet, like files from a browser. Windows can then warn you before you open a downloaded program. A file joined from downloaded parts is marked too. The MEGA link is not stored in the mark.
+
 ## [0.5.0] (2026-12-28)
 
 ### Added

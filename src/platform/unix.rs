@@ -114,5 +114,11 @@ pub fn program_locations(_name: &str) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Only Windows warns before opening files from the internet.
+pub fn mark_downloaded(_path: &Path) {}
+
+/// Marks `to` like a download if one of `from` is marked.
+pub fn keep_download_mark(_from: &[PathBuf], _to: &Path) {}
+
 /// Keeps a console window from appearing. Only Windows opens one.
 pub fn hide_console(_command: &mut std::process::Command) {}

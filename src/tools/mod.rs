@@ -1,6 +1,6 @@
 //! Splits files into numbered volumes and joins them again.
 
-use crate::platform::rename_new;
+use crate::platform::{keep_download_mark, rename_new};
 use sha1::{Digest, Sha1};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -299,6 +299,7 @@ pub fn join_parts(
     if clean && !same_content(&staged, &parts, &mut |n| progress(total + n, work)) {
         return Err("The joined file could not be verified. The parts were kept".into());
     }
+    keep_download_mark(&parts, &staged);
     rename_new(&staged, &output)
         .map_err(|e| format!("Could not save {}: {e}", output.display()))?;
     drop(guard);
