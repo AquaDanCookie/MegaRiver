@@ -486,6 +486,7 @@ fn downloads_tab(
             "Applies to new downloads. Unfinished files are already decrypted, so use a folder only \
              you can read.",
         );
+        #[cfg(unix)]
         toggle(
             ui,
             tokens,
@@ -1134,6 +1135,8 @@ fn automation_tab(
                         }
                         let hint = if webhook {
                             "https://example.org/hook"
+                        } else if cfg!(windows) {
+                            r#""C:\path to\program.exe" --option"#
                         } else {
                             "/path/to/script --option"
                         };
@@ -1180,6 +1183,18 @@ fn automation_tab(
     });
 }
 
+/// Buttons that name the place `KeyStore::Keyring` stands for.
+pub const USE_KEYRING: &str = if cfg!(windows) {
+    "Use Credential Manager"
+} else {
+    "Use the System Keyring"
+};
+pub const RETRY_KEYRING: &str = if cfg!(windows) {
+    "Try Credential Manager Again"
+} else {
+    "Try the Keyring Again"
+};
+
 fn security_tab(ui: &mut egui::Ui, core: &Arc<Core>, state: &mut SettingsUi, tokens: &ThemeTokens) {
     let locked = core.vault.is_locked();
     let store = core.vault.store();
@@ -1207,10 +1222,11 @@ fn security_tab(ui: &mut egui::Ui, core: &Arc<Core>, state: &mut SettingsUi, tok
                     let typed = !state.password.is_empty();
                     vault_button(ui, core, state, typed && !busy, "Unlock", None);
                 } else {
-                    vault_button(ui, core, state, !busy, "Try the Keyring Again", None);
+                    vault_button(ui, core, state, !busy, RETRY_KEYRING, None);
                 }
             } else {
                 let current = match store {
+                KeyStore::Keyring if cfg!(windows) => "The key is in Windows Credential Manager.",
                 KeyStore::Keyring => "The key is in your system keyring.",
                 KeyStore::File => {
                     "The key is in a file only your user can read. Anyone with your user account \
@@ -1226,7 +1242,7 @@ fn security_tab(ui: &mut egui::Ui, core: &Arc<Core>, state: &mut SettingsUi, tok
                 ui.horizontal_wrapped(|ui| {
                     if store != KeyStore::Keyring {
                         let to = Some(KeyStore::Keyring);
-                        vault_button(ui, core, state, !busy, "Use the System Keyring", to);
+                        vault_button(ui, core, state, !busy, USE_KEYRING, to);
                     }
                     if store != KeyStore::File {
                         let to = Some(KeyStore::File);

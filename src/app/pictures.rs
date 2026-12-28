@@ -10,6 +10,9 @@ use crate::mega::fake::{FakeMega, EMAIL, PASSWORD};
 use crate::transfer::TransferItem;
 use crate::ui::dialogs::ActiveDialog;
 use eframe::icon_data::IconDataExt;
+#[cfg(windows)]
+use winit::platform::windows::EventLoopBuilderExtWindows;
+#[cfg(unix)]
 use winit::platform::x11::EventLoopBuilderExtX11;
 
 const MB: u64 = 1024 * 1024;
@@ -263,7 +266,9 @@ fn take_pictures() {
             .with_clamp_size_to_monitor_size(false),
         // Tests don't run on the main thread.
         event_loop_builder: Some(Box::new(|b| {
-            b.with_any_thread(true).with_x11();
+            b.with_any_thread(true);
+            #[cfg(unix)]
+            b.with_x11();
         })),
         ..Default::default()
     };

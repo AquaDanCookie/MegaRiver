@@ -89,11 +89,15 @@ pub fn safe_path_part(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "_".into()
+    let safe = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "_"
     } else {
-        trimmed.to_string()
-    }
+        trimmed
+    };
+    #[cfg(windows)]
+    return crate::platform::windows_name(safe);
+    #[cfg(not(windows))]
+    safe.to_string()
 }
 
 /// Resolves a MEGA file or folder link into downloadable file descriptors with decrypted names and keys.
@@ -343,7 +347,7 @@ mod tests {
             folder_files(&nodes, "Fold1234", &share, sel.as_ref(), "link")
                 .unwrap()
                 .iter()
-                .map(|f| f.relative_path().display().to_string())
+                .map(|f| f.relative_path().display().to_string().replace('\\', "/"))
                 .collect()
         };
         assert_eq!(

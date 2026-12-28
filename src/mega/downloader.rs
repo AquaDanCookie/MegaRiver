@@ -7,6 +7,10 @@ use crate::mega::api::ApiError;
 use crate::mega::containers::megacrypter_url;
 use crate::mega::crypto::{apply_file_ctr, chunk_end, chunk_mac, meta_mac};
 use crate::mega::{fetch_download_url, ResolvedMegaFile};
+use crate::platform::{
+    create_hidden_dir, group_can_read, lock_folder, read_exact_at, remove_locked_folder,
+    rename_new, write_all_at, FolderLock,
+};
 use crate::proxy::{
     build_download_client, classify_error, display_url, error_chain, short_failure, Outcome,
 };
@@ -14,14 +18,13 @@ use crate::services::automation::Event;
 use crate::services::log::Area;
 use crate::services::quota::{account_key, now, DIRECT};
 use crate::services::Core;
-use crate::tools::{rename_new, unused_path};
+use crate::tools::unused_path;
 use crate::transfer::{End, TransferControl, Wait};
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,45 +67,31 @@ pub fn workspace_dir(file: &ResolvedMegaFile, dest: &Path, temp: Option<&Path>) 
         .join(format!(".megariver-{id}"))
 }
 
-/// Removes unfinished data, touching only files this module creates.
-pub fn discard_workspace(dir: &Path) {
+/// Removes unfinished data, touching only files this module creates. Windows needs the
+/// files closed before this.
+fn discard_workspace(dir: &Path, lock: Arc<FolderLock>) {
     for name in ["data", "receipts"] {
         let _ = std::fs::remove_file(dir.join(name));
     }
-    let _ = std::fs::remove_dir(dir);
+    match Arc::into_inner(lock) {
+        Some(lock) => remove_locked_folder(dir, lock),
+        None => {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
 }
 
 /// Like `discard_workspace`, but leaves data a running download is using.
 pub fn discard_idle_workspace(dir: &Path) {
-    if let Ok(Some(_lock)) = lock_folder(dir) {
-        discard_workspace(dir);
+    if let Ok(Some(lock)) = lock_folder(dir) {
+        discard_workspace(dir, Arc::new(lock));
     }
-}
-
-/// Locks an unfinished download's folder until the returned file closes, so two transfers
-/// never write to the same blocks. `None` means another one has it.
-fn lock_folder(dir: &Path) -> std::io::Result<Option<File>> {
-    let lock = match File::open(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    match lock.try_lock() {
-        // Some network drives cannot lock folders. Downloading still works there.
-        Ok(()) | Err(std::fs::TryLockError::Error(_)) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-    }
-    // The previous owner may have finished and removed the folder in between.
-    let current = std::fs::symlink_metadata(dir).is_ok_and(|now| {
-        lock.metadata()
-            .is_ok_and(|m| (m.ino(), m.dev()) == (now.ino(), now.dev()))
-    });
-    Ok(current.then_some(lock))
 }
 
 /// A file inside a locked folder. The lock lasts until the final write is done.
 struct Guarded {
     file: File,
-    _lock: Arc<File>,
+    _lock: Arc<FolderLock>,
 }
 
 impl std::ops::Deref for Guarded {
@@ -118,6 +107,7 @@ struct Workspace {
     data: Arc<Guarded>,
     receipts: Arc<Guarded>,
     macs: BTreeMap<u64, [u8; 16]>,
+    lock: Arc<FolderLock>,
 }
 
 impl Workspace {
@@ -135,26 +125,19 @@ impl Workspace {
     fn try_open(dir: &Path, allow_group: bool) -> Result<Option<Self>, String> {
         let fail = |e: std::io::Error| format!("Could not use the temporary folder: {e}");
         if !dir.exists() {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir)
-                .map_err(fail)?;
+            create_hidden_dir(dir).map_err(fail)?;
         }
         let meta = std::fs::symlink_metadata(dir).map_err(fail)?;
         if !meta.is_dir() {
             return Err("The temporary folder is not a folder".into());
         }
-        // Inherited rules can add group access. Try to take it away before refusing.
-        if meta.mode() & 0o070 != 0 && meta.mode() & 0o007 == 0 && !allow_group {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            if std::fs::metadata(dir).map_err(fail)?.mode() & 0o070 != 0 {
-                let _ = std::fs::remove_dir(dir);
-                return Err(
-                    "Other members of the group can read this folder. Allow it under \
-                     Settings, Downloads, or choose another temporary folder"
-                        .into(),
-                );
-            }
+        if !allow_group && group_can_read(dir).map_err(fail)? {
+            let _ = std::fs::remove_dir(dir);
+            return Err(
+                "Other members of the group can read this folder. Allow it under \
+                 Settings, Downloads, or choose another temporary folder"
+                    .into(),
+            );
         }
         let Some(lock) = lock_folder(dir).map_err(fail)?.map(Arc::new) else {
             return Ok(None);
@@ -177,6 +160,7 @@ impl Workspace {
             receipts: open("receipts")?,
             macs: BTreeMap::new(),
             dir: dir.to_path_buf(),
+            lock,
         }))
     }
 
@@ -201,7 +185,7 @@ impl Workspace {
                 continue;
             }
             buf.resize((chunk_end(start, file.size) - start) as usize, 0);
-            if self.data.read_exact_at(&mut buf, start).is_ok()
+            if read_exact_at(&self.data, &mut buf, start).is_ok()
                 && chunk_mac(&file.file_key, &buf) == mac
             {
                 self.macs.insert(start, mac);
@@ -216,7 +200,7 @@ impl Workspace {
         }
         self.receipts
             .set_len(0)
-            .and_then(|_| self.receipts.write_all_at(&clean, 0))
+            .and_then(|_| write_all_at(&self.receipts, &clean, 0))
             .map_err(|e| format!("Disk write failed: {e}"))
     }
 }
@@ -442,34 +426,42 @@ pub async fn run_download(core: Arc<Core>, job: DownloadJob) -> End {
         }
     }
     watchdog.abort();
+    let _ = watchdog.await;
     if let Some(item) = core.store.write().unwrap().get_mut(job.id) {
         item.active_proxy = None;
     }
 
+    let end = shared.end.lock().unwrap().take();
+    let macs = std::mem::take(&mut *shared.macs.lock().unwrap());
+    // Only `data` stays open, so the files can be removed on Windows too.
+    drop(shared);
+    let (dir, data, lock) = (ws.dir, ws.data, ws.lock);
+    drop(ws.receipts);
+
     if job.control.is_cancelled() {
         if !cfg.downloads.keep_blocks_on_cancel {
-            discard_workspace(&ws.dir);
+            drop(data);
+            discard_workspace(&dir, lock);
         }
         return End::Cancelled;
     }
-    if let Some(end) = shared.end.lock().unwrap().take() {
+    if let Some(end) = end {
         return end;
     }
 
-    let macs = std::mem::take(&mut *shared.macs.lock().unwrap());
     if cfg.verify_file_mac
         && meta_mac(&job.file.file_key.aes_key, macs.values()) != job.file.file_key.meta_mac
     {
-        discard_workspace(&ws.dir);
+        drop(data);
+        discard_workspace(&dir, lock);
         return End::Failed(
             "MEGA's integrity check failed, so the data was discarded. Retry to download it again"
                 .into(),
         );
     }
-    let (dir, dest) = (ws.dir.clone(), job.dest.clone());
-    let data = Arc::clone(&ws.data);
+    let dest = job.dest.clone();
     let size = job.file.size;
-    match tokio::task::spawn_blocking(move || publish(&dir, &data, size, &dest)).await {
+    match tokio::task::spawn_blocking(move || publish(&dir, data, lock, size, &dest)).await {
         Ok(Ok(path)) => {
             job.control.bytes_done.store(size, Ordering::Relaxed);
             if let Some(item) = core.store.write().unwrap().get_mut(job.id) {
@@ -483,27 +475,34 @@ pub async fn run_download(core: Arc<Core>, job: DownloadJob) -> End {
 }
 
 /// Moves the finished data to its destination, never replacing an existing file.
-fn publish(dir: &Path, data: &File, size: u64, dest: &Path) -> Result<PathBuf, String> {
+fn publish(
+    dir: &Path,
+    data: Arc<Guarded>,
+    lock: Arc<FolderLock>,
+    size: u64,
+    dest: &Path,
+) -> Result<PathBuf, String> {
     let fail = |e: std::io::Error| format!("Could not save the finished file: {e}");
     // A resumed workspace could hold trailing bytes from an interrupted write.
     data.set_len(size).map_err(fail)?;
     data.sync_all().map_err(fail)?;
+    drop(data);
     let source = dir.join("data");
     for _ in 0..100 {
         let target = unused_path(dest);
         match rename_new(&source, &target) {
             Ok(()) => {
-                discard_workspace(dir);
+                discard_workspace(dir, lock);
                 return Ok(target);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Another drive: copy next to the destination first, so an interrupted copy
                 // never looks like the finished file.
                 let parent = target.parent().unwrap_or(Path::new("."));
                 let staged = parent.join(format!(".megariver-{}.copy", Uuid::new_v4()));
                 let copied = std::fs::copy(&source, &staged)
-                    .and_then(|_| File::open(&staged)?.sync_all())
+                    .and_then(|_| File::options().write(true).open(&staged)?.sync_all())
                     .and_then(|_| rename_new(&staged, &target));
                 if let Err(e) = copied {
                     let _ = std::fs::remove_file(&staged);
@@ -512,7 +511,7 @@ fn publish(dir: &Path, data: &File, size: u64, dest: &Path) -> Result<PathBuf, S
                     }
                     return Err(fail(e));
                 }
-                discard_workspace(dir);
+                discard_workspace(dir, lock);
                 return Ok(target);
             }
             Err(e) => return Err(fail(e)),
@@ -984,7 +983,7 @@ impl Shared {
         let written = tokio::task::spawn_blocking(move || {
             apply_file_ctr(&key, start, &mut buf);
             let mac = chunk_mac(&key, &buf);
-            data.write_all_at(&buf, start).map(|_| (mac, buf))
+            write_all_at(&data, &buf, start).map(|_| (mac, buf))
         })
         .await;
         let uncount = || {
@@ -1004,9 +1003,7 @@ impl Shared {
         record.extend(mac);
         {
             let mut at = self.receipt_pos.lock().unwrap();
-            self.receipts
-                .write_all_at(&record, *at)
-                .map_err(|e| disk(e.to_string()))?;
+            write_all_at(&self.receipts, &record, *at).map_err(|e| disk(e.to_string()))?;
             *at += RECEIPT as u64;
         }
         self.macs.lock().unwrap().insert(start, mac);
@@ -1138,7 +1135,8 @@ mod tests {
         // Damage one saved chunk: only it and the missing ones are fetched again.
         let ws = workspace_dir(&s.job.file, &s.job.dest, None);
         let f = File::options().write(true).open(ws.join("data")).unwrap();
-        f.write_all_at(&[0xEE; 4], 10).unwrap();
+        write_all_at(&f, &[0xEE; 4], 10).unwrap();
+        drop(f);
         let served = {
             let mut st = s.fake.state.lock().unwrap();
             st.quota_hits = 0;

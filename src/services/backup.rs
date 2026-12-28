@@ -4,6 +4,7 @@
 use super::vault::{open_with, password_key, seal_with};
 use super::Core;
 use crate::config::{write_private, AppConfig, RemoteProxySource};
+use crate::transfer::{SavedTransferEntry, TransferKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -26,6 +27,33 @@ const RECORDS: [&str; 6] = [
 struct Profile {
     config: AppConfig,
     records: BTreeMap<String, Value>,
+}
+
+/// A backup made on Windows has folders that mean nothing on Linux, and the other way
+/// round. Those fall back to the folders in use here.
+fn adopt_paths(new: &mut AppConfig, here: &AppConfig, records: &mut BTreeMap<String, Value>) {
+    if !new.download_dir.is_absolute() {
+        new.download_dir = here.download_dir.clone();
+    }
+    new.downloads.temp_dir.take_if(|d| !d.is_absolute());
+    new.downloads.watch_folder.take_if(|d| !d.is_absolute());
+    let Some(queue) = records.get_mut("queue") else {
+        return;
+    };
+    let Ok(mut entries) = serde_json::from_value::<Vec<SavedTransferEntry>>(queue.clone()) else {
+        return;
+    };
+    for e in &mut entries {
+        e.temp_dir.take_if(|d| !d.is_absolute());
+        if let (TransferKind::Download, false, Some(file)) =
+            (e.kind, e.target_path.is_absolute(), &e.file)
+        {
+            e.target_path = new.download_dir.join(file.relative_path());
+        }
+    }
+    if let Ok(changed) = serde_json::to_value(entries) {
+        *queue = changed;
+    }
 }
 
 impl Core {
@@ -94,6 +122,7 @@ impl Core {
         // Folders and permissions from another machine need a fresh look.
         new.downloads.watch_enabled = false;
         new.downloads.allow_group_access = false;
+        adopt_paths(new, old, &mut profile.records);
 
         // Frozen first, so the regular save can't write over what is being restored.
         self.freeze_state();
@@ -147,6 +176,53 @@ impl Core {
 mod tests {
     use super::*;
     use crate::services::automation::{Event, Rule};
+
+    #[test]
+    fn folders_from_another_system_are_replaced() {
+        let foreign = if cfg!(windows) {
+            "/home/me/Downloads"
+        } else {
+            r"C:\Users\me\Downloads"
+        };
+        let dir = std::env::temp_dir();
+        let here = AppConfig {
+            download_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut new = AppConfig {
+            download_dir: foreign.into(),
+            ..Default::default()
+        };
+        new.downloads.temp_dir = Some(foreign.into());
+        let entry = |target: std::path::PathBuf| {
+            let mut item = crate::transfer::TransferItem::new(
+                TransferKind::Download,
+                "a.txt".into(),
+                String::new(),
+                target,
+                1,
+                1,
+            );
+            item.file = Some(crate::mega::ResolvedMegaFile {
+                name: "a.txt".into(),
+                folder_path: vec!["Shared".into()],
+                ..Default::default()
+            });
+            item.to_saved()
+        };
+        let queue = [entry(foreign.into()), entry(dir.join("kept.txt"))];
+        let mut records =
+            BTreeMap::from([("queue".to_string(), serde_json::to_value(queue).unwrap())]);
+        adopt_paths(&mut new, &here, &mut records);
+        assert_eq!(
+            (new.download_dir, new.downloads.temp_dir),
+            (dir.clone(), None)
+        );
+        let queue: Vec<SavedTransferEntry> =
+            serde_json::from_value(records.remove("queue").unwrap()).unwrap();
+        assert_eq!(queue[0].target_path, dir.join("Shared").join("a.txt"));
+        assert_eq!(queue[1].target_path, dir.join("kept.txt"));
+    }
 
     #[tokio::test]
     async fn a_backup_restores_accounts_and_merges_proxies() {

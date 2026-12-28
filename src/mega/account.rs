@@ -1044,14 +1044,14 @@ fn parse_key_store(data: &[u8], master: &[u8; 16]) -> Option<HashMap<String, [u8
 /// MEGA's file fingerprint: sparse CRCs plus the modification time. Its own apps read the
 /// file date from it and use it to recognise unchanged files.
 pub fn fingerprint(file: &std::fs::File, offset: u64, size: u64, modified: i64) -> Option<String> {
-    use std::os::unix::fs::FileExt;
+    use crate::platform::read_exact_at;
     const FULL: u64 = 8192;
     let mut crc = [0u8; 16];
     if size <= 16 {
-        file.read_exact_at(&mut crc[..size as usize], offset).ok()?;
+        read_exact_at(file, &mut crc[..size as usize], offset).ok()?;
     } else if size <= FULL {
         let mut buf = vec![0u8; size as usize];
-        file.read_exact_at(&mut buf, offset).ok()?;
+        read_exact_at(file, &mut buf, offset).ok()?;
         for i in 0..4 {
             let part = &buf[i * buf.len() / 4..(i + 1) * buf.len() / 4];
             crc[i * 4..][..4].copy_from_slice(&crc32(part, !0).to_be_bytes());
@@ -1062,7 +1062,7 @@ pub fn fingerprint(file: &std::fs::File, offset: u64, size: u64, modified: i64) 
             for j in 0..32u64 {
                 let at = ((size - 64) as u128 * (i * 32 + j) as u128 / 127) as u64;
                 let mut block = [0u8; 64];
-                file.read_exact_at(&mut block, offset + at).ok()?;
+                read_exact_at(file, &mut block, offset + at).ok()?;
                 state = crc32_update(&block, state);
             }
             crc[i as usize * 4..][..4].copy_from_slice(&(!state).to_be_bytes());
@@ -1182,7 +1182,11 @@ mod tests {
         let url = session.create_link(&drive, &shows).await.unwrap();
         let files = crate::mega::resolve_link(&api, &url).await.unwrap();
         assert_eq!(
-            files[0].relative_path().display().to_string(),
+            files[0]
+                .relative_path()
+                .display()
+                .to_string()
+                .replace('\\', "/"),
             "Shows/Season 1/pilot.mkv"
         );
 

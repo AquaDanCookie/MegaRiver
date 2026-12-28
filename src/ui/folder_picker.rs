@@ -636,7 +636,7 @@ mod tests {
         let chosen = p.take_selected();
         let paths: Vec<String> = chosen
             .iter()
-            .map(|f| f.relative_path().display().to_string())
+            .map(|f| f.relative_path().display().to_string().replace('\\', "/"))
             .collect();
         assert_eq!(
             paths,

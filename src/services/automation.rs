@@ -83,6 +83,7 @@ pub struct Automation {
 }
 
 /// Splits a command line into arguments. Quotes group words; nothing is passed to a shell.
+/// Windows paths are full of backslashes, so there they are ordinary characters.
 pub fn split_command(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -92,7 +93,7 @@ pub fn split_command(text: &str) -> Result<Vec<String>, String> {
     while let Some(c) = chars.next() {
         match (c, quote) {
             (c, Some(q)) if c == q => quote = None,
-            ('\\', q) if q != Some('\'') => {
+            ('\\', q) if cfg!(unix) && q != Some('\'') => {
                 cur.push(chars.next().ok_or("The command ends with a backslash")?);
                 started = true;
             }
@@ -138,7 +139,9 @@ fn spawn(text: &str) -> Result<tokio::process::Child, String> {
     } else {
         split_command(text)?
     };
-    tokio::process::Command::new(&args[0])
+    let mut command = std::process::Command::new(&args[0]);
+    crate::platform::hide_console(&mut command);
+    tokio::process::Command::from(command)
         .args(&args[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -313,6 +316,12 @@ mod tests {
 
     #[test]
     fn splits_commands_without_a_shell() {
+        #[cfg(windows)]
+        assert_eq!(
+            split_command(r#""C:\my tools\" C:\run.exe 'a "b"' "" %PATH%"#).unwrap(),
+            [r"C:\my tools\", r"C:\run.exe", "a \"b\"", "", "%PATH%"]
+        );
+        #[cfg(unix)]
         assert_eq!(
             split_command(r#""/opt/my app/run" --name 'a b' c\ d "" $HOME"#).unwrap(),
             ["/opt/my app/run", "--name", "a b", "c d", "", "$HOME"]
@@ -330,7 +339,11 @@ mod tests {
         let _ = std::fs::remove_file(&out);
         let rule = Rule {
             command: Action {
-                text: format!("sh -c \"echo ran >> {}\"", out.display()),
+                text: if cfg!(windows) {
+                    format!("cmd /d /c echo ran>> {}", out.display())
+                } else {
+                    format!("sh -c \"echo ran >> {}\"", out.display())
+                },
                 enabled: true,
             },
             ..Default::default()
@@ -350,7 +363,7 @@ mod tests {
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "ran\n");
+        assert_eq!(std::fs::read_to_string(&out).unwrap().trim_end(), "ran");
         let _ = std::fs::remove_file(out);
     }
 }

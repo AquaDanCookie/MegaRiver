@@ -5,7 +5,7 @@
 <h1 align="center">MegaRiver</h1>
 
 <p align="center">
-  A native MEGA client for Linux, rewritten from
+  A native MEGA client for Linux and Windows, rewritten from
   <a href="https://github.com/tonikelope/megabasterd">MegaBasterd</a> and MegaBasterd2 in Rust
   with <a href="https://github.com/emilk/egui">egui</a>. It downloads, uploads and streams,
   manages your MEGA accounts, and can continue through SmartProxy when the download quota
@@ -14,7 +14,7 @@
 
 <p align="center">
   <img alt="Rust 1.89+" src="https://emblem.xdan.cc/badge.svg?label=rust&amp;message=1.89%2B&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=rust">
-  <img alt="Platform: Linux" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=linux">
+  <img alt="Platform: Linux and Windows" src="https://emblem.xdan.cc/badge.svg?label=platform&amp;message=Linux%20%7C%20Windows&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=linux">
   <img alt="License: GPL-3.0-or-later" src="https://emblem.xdan.cc/badge.svg?label=license&amp;message=GPL-3.0-or-later&amp;look=connected&amp;labelColor=%233D3D3D&amp;color=%23BE3127&amp;icon=material-symbols:license">
 </p>
 
@@ -58,32 +58,48 @@
 - **Streaming:** plays MEGA videos in mpv, VLC or any other player, including videos stored in parts.
 - **History:** how every transfer, split and join ended, with links and retry.
 - **Automation:** run a command or call a web address when the quota is reached or work finishes.
-- **Security:** accounts, sessions, queue and history are encrypted on disk. The key is kept in the system keyring, in a private file, or behind a master password.
+- **Security:** accounts, sessions, queue and history are encrypted on disk. The key is kept in the system keyring (Credential Manager on Windows), in a private file, or behind a master password.
 - **Desktop:** tray icon, notifications, encrypted settings backup, a debug log without names or links.
 - **Appearance:** light and dark themes, six accent colors or your own, row density, corner radius and text size.
 - **Right-click menus** on transfers, accounts, files and every text field (Cut, Copy, Paste, Select All).
 
-`ffmpeg` and `ffprobe` are used for video badges and previews if they are installed.
+`ffmpeg` and `ffprobe` are used for video badges and previews if they are installed. On Windows, put `ffmpeg.exe` and `ffprobe.exe` next to `megariver.exe` or in a folder on your `PATH`.
 
 ### Coming from MegaRiver 0.2 or MegaBasterd2
 
-Settings from 0.2 are carried over at the first start. Accounts from MegaBasterd2 can be imported from its account backup, but its full settings backup (`.mb2backup`) cannot be read. MegaRiver is Linux only and in English.
+Settings from 0.2 are carried over at the first start. Accounts from MegaBasterd2 can be imported from its account backup, but its full settings backup (`.mb2backup`) cannot be read. MegaRiver is in English only.
 
 ## Download
 
-Grab `megariver-<version>-linux-x86_64.tar.gz` from the [Releases](https://github.com/AquaDanCookie/MegaRiver/releases) page, then:
+Both builds are on the [Releases](https://github.com/AquaDanCookie/MegaRiver/releases) page.
+
+### Linux
+
+Grab `MegaRiver-v<version>-x86_64-linux.tar.gz`, then:
 
 ```bash
-tar xzf megariver-*-linux-x86_64.tar.gz
-cd megariver-*-linux-x86_64
+tar xzf MegaRiver-v*-x86_64-linux.tar.gz
+cd MegaRiver-v*-x86_64-linux
 ./install.sh
 ```
 
 The prebuilt binary is for 64-bit Linux with glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, CachyOS and similar. On older systems, build from source instead.
 
+### Windows
+
+1. Grab `MegaRiver-v<version>-x86_64-windows.zip`.
+2. Right-click it, choose **Extract All**, and open the extracted folder.
+3. Double-click `megariver.exe`.
+
+It needs 64-bit Windows 10 or 11 and a graphics driver with OpenGL 2.0 or newer. There is no installer: keep the folder anywhere you like, and right-click `megariver.exe` to pin it to Start.
+
+The program is not signed, so SmartScreen may warn at the first start. Choose **More info**, then **Run anyway**.
+
+Settings, saved accounts and the queue are in `%APPDATA%\megariver`. To remove MegaRiver, delete its folder and, if you want, that one.
+
 ## Install From Source
 
-Needs a Rust toolchain ([rustup.rs](https://rustup.rs)).
+Needs a Rust toolchain ([rustup.rs](https://rustup.rs)). On Linux:
 
 ```bash
 ./install.sh
@@ -96,6 +112,12 @@ This builds a release binary and installs it for your user only, with no root ne
 - `~/.local/share/icons/hicolor/*/apps/megariver.{svg,png}`
 
 The window sets its Wayland app ID to `megariver`, so KDE and GNOME match it to the launcher and show the MegaRiver icon in the taskbar. Run `./install.sh` again after changing the code. `./install.sh --uninstall` removes the files and leaves your settings alone.
+
+On Windows, Rust also needs the C++ build tools that its installer offers. This builds `target\release\megariver.exe`, which runs on its own:
+
+```powershell
+cargo build --release
+```
 
 ## Build and Run Without Installing
 
@@ -128,7 +150,7 @@ This one opens a Mail.tm mailbox of yours and reads its messages:
 MAIL_TEST_ADDRESS='...' MAIL_TEST_PASSWORD='...' cargo test --release -- --ignored --nocapture live_mailbox
 ```
 
-The normal test run clicks every button in the app against a local stand-in for MEGA. It takes a minute or two and needs `ffmpeg`.
+The normal test run clicks every button in the app against a local stand-in for MEGA. It takes a minute or two and needs `ffmpeg`. GitHub runs it on Linux and Windows for every change.
 
 This one saves a picture of every page with example data, in both themes. It needs a display, and a virtual one works:
 
@@ -155,6 +177,9 @@ Appearance settings: light or dark mode, accent color, row density, corner radiu
 ## Known Limitations
 
 - Signing in, uploading and managing drives are tested against a local stand-in for MEGA, not yet with an account on the real service. Try a small file first, and keep the originals until you have checked the upload. Downloading a public file from MEGA is tested.
+- The Windows version has only been run in GitHub's Windows runner so far: the test suite, plus starting the program, hiding it in the tray and quitting.
+- On Windows, a virtual machine or remote desktop without OpenGL 2.0 cannot show the window. MegaRiver says so and ends.
+- The setting for folders that a group can read exists only on Linux. On Windows, unfinished downloads have the same access rules as the folder they are saved in.
 - Mail.tm mailboxes only work while Mail.tm offers email domains. Its list was empty in late December 2026.
 
 ## Keyboard Shortcuts

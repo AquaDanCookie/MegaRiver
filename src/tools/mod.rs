@@ -1,5 +1,6 @@
 //! Splits files into numbered volumes and joins them again.
 
+use crate::platform::rename_new;
 use sha1::{Digest, Sha1};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -49,34 +50,6 @@ pub fn unused_path(path: &Path) -> PathBuf {
         .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
         .find(|p| !p.exists())
         .expect("some number is free")
-}
-
-/// Moves a file without ever replacing another one.
-pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
-    let (a, b) = (c(from)?, c(to)?);
-    // SAFETY: both arguments are NUL-terminated strings that outlive the call.
-    let done = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if done == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        // Some network and FUSE filesystems lack the flag.
-        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) if !to.exists() => {
-            std::fs::rename(from, to)
-        }
-        _ => Err(err),
-    }
 }
 
 pub fn sha1_of(path: &Path, progress: Progress) -> Result<String, String> {

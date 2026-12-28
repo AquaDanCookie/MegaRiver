@@ -12,6 +12,14 @@ fn dialog(filter: Option<Filter>, dir: Option<&Path>) -> rfd::FileDialog {
     if let Some((name, extensions)) = filter {
         dialog = dialog.add_filter(name, extensions);
     }
+    // The Windows dialog does not open at all when it starts in a file.
+    let dir = dir.and_then(|d| {
+        if cfg!(windows) && !d.is_dir() {
+            d.parent().filter(|p| p.is_dir())
+        } else {
+            Some(d)
+        }
+    });
     if let Some(dir) = dir {
         dialog = dialog.set_directory(dir);
     }
@@ -50,25 +58,40 @@ mod real {
 
     /// Opens a folder or web page with the desktop's default program.
     pub fn open(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+        // Windows would run "Show.exe" when asked for a folder "Show" that is gone.
+        #[cfg(windows)]
+        {
+            let target = target.as_ref();
+            let page = target.to_str().is_some_and(|t| t.starts_with("https://"));
+            if !page && !Path::new(target).is_dir() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+        }
         open::that_detached(target)
     }
 
     /// Starts a program without waiting for it. False if it isn't installed.
     pub fn launch(program: &str, args: &[&str]) -> bool {
-        use std::process::Stdio;
-        let started = std::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match started {
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
-                true
+        use std::process::{Command, Stdio};
+        let mut places = vec![PathBuf::from(program)];
+        places.extend(crate::platform::program_locations(program));
+        places.iter().any(|place| {
+            let mut command = Command::new(place);
+            crate::platform::hide_console(&mut command);
+            let started = command
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match started {
+                Ok(mut child) => {
+                    std::thread::spawn(move || child.wait());
+                    true
+                }
+                Err(_) => false,
             }
-            Err(_) => false,
-        }
+        })
     }
 }
 

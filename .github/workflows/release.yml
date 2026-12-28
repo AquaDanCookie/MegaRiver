@@ -1,56 +1,131 @@
-# Builds the Linux release download when a GitHub release is published, and attaches it.
-# Ubuntu 22.04 links against glibc 2.35, so the binary runs on most current distros.
 name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Release tag to attach the build to (e.g. v0.2.0)
-        required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  linux-x86_64:
-    runs-on: ubuntu-22.04
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  build:
+    name: Build for ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # An older glibc lets the binary start on older distributions.
+          - platform: linux
+            os: ubuntu-22.04
+          - platform: windows
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
+      - name: Check out repository
+        uses: actions/checkout@v7
 
-      - name: Install build dependencies
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg pkg-config libxkbcommon-dev libwayland-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev \
+            libgl1-mesa-dri xvfb
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Test
-        run: cargo test --release
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          version="${TAG#v}"
-          dir="megariver-${version}-linux-x86_64"
-          mkdir -p "$dir/assets"
-          cp target/release/megariver install.sh README.md LICENSE "$dir/"
-          cp assets/fonts/LICENSE-*.txt "$dir/"
-          cp assets/megariver.svg assets/megariver-256.png assets/megariver.desktop "$dir/assets/"
-          tar czf "$dir.tar.gz" "$dir"
-          sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
-          echo "Needs glibc: $(objdump -T target/release/megariver | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          set -euo pipefail
+          name="MegaRiver-${GITHUB_REF_NAME//\//-}-x86_64-${PLATFORM}"
+          mkdir -p "release/${name}"
+          cp README.md LICENSE CHANGELOG.md assets/fonts/LICENSE-*.txt "release/${name}/"
+          if [ "$PLATFORM" = windows ]; then
+            cp target/release/megariver.exe "release/${name}/"
+            cd release
+            7z a "${name}.zip" "${name}"
+          else
+            cp target/release/megariver install.sh "release/${name}/"
+            mkdir "release/${name}/assets"
+            cp assets/megariver.svg assets/megariver-256.png assets/megariver.desktop \
+              "release/${name}/assets/"
+            echo "Needs glibc: $(objdump -T target/release/megariver | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+            cd release
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -r "${name}"
 
-      - name: Upload to the release
+      - name: Start the packaged program on Linux
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          mkdir unpacked
+          tar -xzf release/*.tar.gz -C unpacked
+          xvfb-run -a .github/scripts/start-linux.sh unpacked/*
+
+      - name: Start the packaged program on Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          7z x (Get-Item release/*.zip) -ounpacked
+          $exe = (Get-Item unpacked/*/megariver.exe).FullName
+          if (Select-String -Path $exe -Pattern "VCRUNTIME140" -Quiet) {
+            throw "The program needs the Visual C++ runtime"
+          }
+          .github/scripts/start-windows.ps1 -Exe $exe
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download builds
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Read notes from the changelog
+        run: |
+          set -euo pipefail
+          awk -v head="## [${GITHUB_REF_NAME#v}]" '
+            index($0, "## [") == 1 { on = (index($0, head) == 1); next }
+            on
+          ' CHANGELOG.md > changes.md
+          if ! grep -q '[^[:space:]]' changes.md; then
+            echo "CHANGELOG.md has no notes for ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          { echo "## What's new"; cat changes.md; } > notes.md
+
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" megariver-*-linux-x86_64.tar.gz* --clobber
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "MegaRiver ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag

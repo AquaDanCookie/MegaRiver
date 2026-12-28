@@ -11,7 +11,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::Duration;
 
 const MAGIC: &[u8] = b"MRV1";
 
@@ -70,9 +69,10 @@ use keyring::*;
 #[cfg(test)]
 use memory::*;
 
+#[cfg(unix)]
 #[cfg_attr(test, allow(dead_code))]
 mod keyring {
-    use super::*;
+    use std::time::Duration;
 
     async fn with_keyring<T>(
         work: impl std::future::Future<Output = Result<T, secret_service::Error>>,
@@ -154,6 +154,70 @@ mod keyring {
             Ok(())
         })
         .await;
+    }
+}
+
+/// Windows Credential Manager, which encrypts entries for the signed-in user.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod keyring {
+    use crate::platform::wide;
+    use std::io::Error;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+        CRED_TYPE_GENERIC,
+    };
+
+    fn target(id: &str) -> Vec<u16> {
+        wide(format!("MegaRiver/vault/{id}"))
+    }
+
+    fn failed() -> String {
+        format!("Windows Credential Manager: {}", Error::last_os_error())
+    }
+
+    pub async fn keyring_store(id: &str, key: &[u8; 32], _prompt: bool) -> Result<(), String> {
+        let (mut target, mut user, mut blob) = (target(id), wide("MegaRiver vault key"), *key);
+        let entry = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: user.as_mut_ptr(),
+            Flags: 0,
+            Comment: null_mut(),
+            LastWritten: Default::default(),
+            AttributeCount: 0,
+            Attributes: null_mut(),
+            TargetAlias: null_mut(),
+        };
+        // SAFETY: everything the entry points to outlives the call.
+        if unsafe { CredWriteW(&entry, 0) } == 0 {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
+    pub async fn keyring_load(id: &str) -> Result<[u8; 32], String> {
+        let mut entry = null_mut::<CREDENTIALW>();
+        // SAFETY: on success the entry is valid until it is freed, after the copy.
+        unsafe {
+            if CredReadW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0, &mut entry) == 0 {
+                return Err(failed());
+            }
+            let (blob, len) = ((*entry).CredentialBlob, (*entry).CredentialBlobSize);
+            let key = (len == 32 && blob.cast_const() != null())
+                .then(|| *blob.cast_const().cast::<[u8; 32]>());
+            CredFree(entry.cast());
+            key.ok_or_else(|| "Windows Credential Manager returned a damaged key".into())
+        }
+    }
+
+    pub async fn keyring_delete(id: &str) {
+        // SAFETY: the name ends in a zero.
+        unsafe { CredDeleteW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0) };
     }
 }
 
@@ -366,12 +430,40 @@ mod tests {
         vault.unlock("long enough").await.unwrap();
         assert_eq!(vault.load::<Vec<String>>("notes").unwrap(), ["secret"]);
 
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join("vault.key"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("vault.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let list = std::process::Command::new("icacls")
+                .arg(dir.join("vault.key"))
+                .output()
+                .unwrap();
+            let list = String::from_utf8_lossy(&list.stdout).into_owned();
+            // One line for this user, one for Windows itself, nothing inherited.
+            assert_eq!(list.matches(":(F)").count(), 2, "{list}");
+            assert!(
+                list.contains("SYSTEM:(F)") && !list.contains("(I)"),
+                "{list}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn credential_manager_keeps_the_key() {
+        let id = format!("test-{}", uuid::Uuid::new_v4());
+        assert!(keyring::keyring_load(&id).await.is_err());
+        keyring::keyring_store(&id, &[7; 32], true).await.unwrap();
+        assert_eq!(keyring::keyring_load(&id).await.unwrap(), [7; 32]);
+        keyring::keyring_delete(&id).await;
+        assert!(keyring::keyring_load(&id).await.is_err());
     }
 }

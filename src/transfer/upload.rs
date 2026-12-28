@@ -75,10 +75,7 @@ impl UploadSpec {
     }
 }
 
-pub fn modified_secs(meta: &std::fs::Metadata) -> i64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.mtime()
-}
+pub use crate::platform::modified_secs;
 
 /// A file or folder picked for upload, with everything found inside it.
 #[derive(Debug, Clone, Default, PartialEq)]

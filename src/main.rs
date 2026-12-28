@@ -1,6 +1,13 @@
+// The debug build keeps its console for messages.
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod app;
 mod config;
 mod mega;
+mod platform;
 mod proxy;
 mod services;
 mod tools;
@@ -119,6 +126,8 @@ fn main() -> eframe::Result<()> {
             if !app.lock().unwrap().tick_hidden() {
                 break false;
             }
+            #[cfg(windows)]
+            desktop::answer_messages();
             std::thread::sleep(Duration::from_millis(150));
         };
         if !reopen {
@@ -127,5 +136,12 @@ fn main() -> eframe::Result<()> {
     };
     app.lock().unwrap().shut_down(&runtime);
     runtime.shutdown_timeout(Duration::from_secs(2));
+    #[cfg(windows)]
+    if let Err(e) = &result {
+        desktop::show_fatal(&format!(
+            "The window could not be opened. MegaRiver needs a graphics driver with OpenGL 2.0 \
+             or newer.\n\n{e}"
+        ));
+    }
     result
 }

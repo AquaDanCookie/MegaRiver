@@ -144,7 +144,11 @@ fn open_player(url: &str) -> Result<(), String> {
     for (player, args) in [
         ("mpv", vec!["--force-window=immediate", url]),
         ("vlc", vec![url]),
+        #[cfg(windows)]
+        ("mpvnet", vec![url]),
+        #[cfg(unix)]
         ("celluloid", vec![url]),
+        #[cfg(unix)]
         ("haruna", vec![url]),
     ] {
         if crate::ui::outside::launch(player, &args) {

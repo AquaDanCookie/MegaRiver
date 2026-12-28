@@ -7,6 +7,7 @@ use crate::services::accounts::AccountStatus;
 use crate::services::vault::KeyStore;
 use crate::ui::dialogs::ActiveDialog;
 use crate::ui::outside::{CLIPBOARD, OPENED, PICKS};
+use crate::ui::settings::{RETRY_KEYRING, USE_KEYRING};
 use egui::accesskit::Role;
 use egui::{Event as Input, Key, Modifiers, Order, PointerButton, Pos2, ViewportCommand};
 use std::collections::BTreeSet;
@@ -772,8 +773,11 @@ fn settings(w: &mut Walk) {
     assert!(w.cfg().downloads.temp_dir.is_some());
     w.app.cfg.downloads.temp_dir = None;
     w.app.apply_config();
-    let nas = "Allow folders whose group can read unfinished files (some NAS shares need this)";
-    w.switch(nas, |c| c.downloads.allow_group_access);
+    #[cfg(unix)]
+    {
+        let nas = "Allow folders whose group can read unfinished files (some NAS shares need this)";
+        w.switch(nas, |c| c.downloads.allow_group_access);
+    }
     for (label, value, get) in [
         (
             "Downloads at once",
@@ -990,7 +994,7 @@ fn settings(w: &mut Walk) {
         w.at("Browse", nth, PointerButton::Primary);
     }
     assert!(program.exists());
-    w.fill(0, "true");
+    w.fill(0, if cfg!(windows) { "whoami" } else { "true" });
     w.click("Test");
     w.until("the command", |w| w.shows("Started"));
     w.fill(1, &hook);
@@ -1012,7 +1016,7 @@ fn settings(w: &mut Walk) {
     w.tab("Security", SettingsTab::Security);
     let other = |s: KeyStore| {
         if s == KeyStore::File {
-            "Use the System Keyring"
+            USE_KEYRING
         } else {
             "Use a Private File"
         }
@@ -1036,7 +1040,7 @@ fn settings(w: &mut Walk) {
     w.until("the new password", |w| w.has("Use a Private File"));
     w.click("Use a Private File");
     w.until("the file", |w| {
-        w.app.core.vault.store() == KeyStore::File && w.has("Use the System Keyring")
+        w.app.core.vault.store() == KeyStore::File && w.has(USE_KEYRING)
     });
 
     w.tab("Debug Log", SettingsTab::Log);
@@ -2323,7 +2327,7 @@ fn endings(mut w: Walk) -> Walk {
     assert!(key && w.core().vault.is_locked());
     w.app.errors.clear();
     w.click("Unlock");
-    w.click("Try the Keyring Again");
+    w.click(RETRY_KEYRING);
     w.until("the vault", |w| w.app.core.accounts.emails() == [EMAIL]);
     assert!(!w.core().vault.is_locked());
     // Closing while something is still downloading.

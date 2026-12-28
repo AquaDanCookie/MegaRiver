@@ -1,3 +1,4 @@
+use crate::platform::{create_private_file, replace_file};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -481,21 +482,16 @@ impl Default for AppConfig {
 /// Writes a file only this user can read, replacing the old one in a single step.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or("Invalid path")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = create_private_file(tmp.as_ref())?;
         f.write_all(data)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        drop(f);
+        replace_file(tmp.as_ref(), path)
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

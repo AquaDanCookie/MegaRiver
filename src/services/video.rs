@@ -203,7 +203,9 @@ const INPUT_LIMITS: [&str; 8] = [
 const VIDEO_FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,asf,avi,flv,live_flv,mpegts,mpegvideo,mpeg,m4v,mxf,nsv,ogg,rm,yuv4mpegpipe,amv,hevc,h264";
 
 async fn run_tool(program: &str, args: Vec<std::ffi::OsString>) -> Option<Vec<u8>> {
-    let child = tokio::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    crate::platform::hide_console(&mut command);
+    let child = tokio::process::Command::from(command)
         .args(args)
         .env_remove("FFREPORT")
         .stdin(Stdio::null())

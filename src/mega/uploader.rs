@@ -15,7 +15,6 @@ use crate::transfer::{End, TransferControl, Wait};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -257,12 +256,8 @@ impl Drop for TempDir {
 }
 
 fn tempdir() -> Result<TempDir, String> {
-    use std::os::unix::fs::DirBuilderExt;
     let dir = std::env::temp_dir().join(format!("megariver-{}", Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| e.to_string())?;
+    crate::platform::create_private_dir(&dir).map_err(|e| e.to_string())?;
     Ok(TempDir(dir))
 }
 
@@ -719,7 +714,7 @@ impl Sending {
         let (offset, size) = (self.piece.offset, self.piece.len);
         tokio::task::spawn_blocking(move || {
             let mut data = vec![0u8; (end - start) as usize];
-            file.read_exact_at(&mut data, offset + start)
+            crate::platform::read_exact_at(&file, &mut data, offset + start)
                 .map_err(|e| format!("Could not read the file: {e}"))?;
             let mut macs = Vec::new();
             let mut pos = start;
@@ -913,7 +908,10 @@ mod tests {
             )
             .await;
             assert!(matches!(end, End::Done(_)), "{end:?}");
-            out.push((rel.display().to_string(), std::fs::read(dest).unwrap()));
+            out.push((
+                rel.display().to_string().replace('\\', "/"),
+                std::fs::read(dest).unwrap(),
+            ));
         }
         out.sort();
         out
