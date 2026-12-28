@@ -3,7 +3,7 @@ use crate::transfer::{format_speed, TransferStore};
 use crate::ui::icons::{icon_widget, paint_icon, IconKind};
 use crate::ui::speed_graph::show_speed_sparkline;
 use crate::ui::theme::ThemeTokens;
-use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
+use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
@@ -52,10 +52,11 @@ pub fn show_sidebar(
         open_updates: false,
     };
 
-    let width = 228.0;
+    let width = tokens.scaled(228.0);
     let (active_cnt, completed_cnt, all_cnt, uploads_cnt) = store.counts();
 
     egui::SidePanel::left("megariver_sidebar")
+        .show_separator_line(false)
         .resizable(false)
         .exact_width(width)
         .frame(
@@ -77,32 +78,35 @@ pub fn show_sidebar(
                 .show_inside(ui, |ui| {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        icon_widget(ui, 12.0, IconKind::Download, tokens.text_secondary);
+                        // In line with the icons and counts of the page list.
+                        ui.add_space(10.0);
+                        icon_widget(ui, 16.0, IconKind::Download, tokens.text_secondary);
                         ui.label(
                             RichText::new(format_speed(store.total_download_bps))
-                                .size(12.0)
+                                .size(tokens.px(13.0))
                                 .color(tokens.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(10.0);
                             ui.label(
                                 RichText::new(format_speed(store.total_upload_bps))
-                                    .size(12.0)
+                                    .size(tokens.px(13.0))
                                     .color(tokens.text_secondary),
                             );
-                            icon_widget(ui, 12.0, IconKind::Upload, tokens.text_secondary);
+                            icon_widget(ui, 16.0, IconKind::Upload, tokens.text_secondary);
                         });
                     });
                     if !badges.proxied.is_empty() {
                         ui.label(
                             RichText::new("General proxy on")
-                                .size(12.0)
+                                .size(tokens.px(13.0))
                                 .color(tokens.warning),
                         )
                         .on_hover_text(format!("Used for: {}", badges.proxied.join(", ")));
                     }
                     if let Some(version) = &badges.update {
                         let text = format!("MegaRiver {version} is available");
-                        if ui.link(RichText::new(text).size(12.0)).clicked() {
+                        if ui.link(RichText::new(text).size(tokens.px(13.0))).clicked() {
                             out.open_updates = true;
                         }
                     }
@@ -111,73 +115,33 @@ pub fn show_sidebar(
                         ui.add_space(6.0);
                         show_speed_sparkline(ui, &store.speed_history_bps, tokens);
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let next_icon = if cfg.ui.theme_mode == ThemeMode::Dark {
-                            IconKind::Sun
-                        } else {
-                            IconKind::Moon
-                        };
-                        let tip = if cfg.ui.theme_mode == ThemeMode::Dark {
-                            "Switch to light theme"
-                        } else {
-                            "Switch to dark theme"
-                        };
-                        if icon_button(ui, next_icon, tip, tokens).clicked() {
-                            cfg.ui.theme_mode = match cfg.ui.theme_mode {
-                                ThemeMode::Dark => ThemeMode::Light,
-                                ThemeMode::Light => ThemeMode::Dark,
-                            };
-                            out.theme_toggled = true;
-                        }
-                        ui.label(
-                            RichText::new(if cfg.ui.theme_mode == ThemeMode::Dark {
-                                "Dark theme"
-                            } else {
-                                "Light theme"
-                            })
-                            .size(12.0)
-                            .color(tokens.text_secondary),
-                        );
+                    ui.add_space(8.0);
+                    let dark = cfg.ui.theme_mode == ThemeMode::Dark;
+                    let (icon, label, tip) = if dark {
+                        (IconKind::Sun, "Dark theme", "Switch to light theme")
+                    } else {
+                        (IconKind::Moon, "Light theme", "Switch to dark theme")
+                    };
+                    let resp = row(ui, icon, label, None, false, tokens);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip)
                     });
-                    ui.add_space(2.0);
+                    if resp.on_hover_text(tip).clicked() {
+                        cfg.ui.theme_mode = if dark {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        };
+                        out.theme_toggled = true;
+                    }
                 });
 
             egui::ScrollArea::vertical()
                 .id_salt("megariver_sidebar_nav")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Brand header
-                    ui.horizontal(|ui| {
-                        let mark_size = Vec2::splat(28.0);
-                        let (mark_rect, _) = ui.allocate_exact_size(mark_size, Sense::hover());
-                        ui.painter().rect_filled(
-                            mark_rect,
-                            CornerRadius::same(tokens.control_radius as u8),
-                            crate::ui::theme::MEGABASTERD_RED,
-                        );
-                        // The brand mark keeps the logo colors whatever accent is chosen, so it
-                        // always matches the taskbar icon (assets/megariver.svg).
-                        paint_icon(
-                            ui.painter(),
-                            mark_rect.shrink(4.0),
-                            IconKind::RiverMark,
-                            Color32::BLACK,
-                        );
-
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("MegaRiver")
-                                .size(16.0)
-                                .strong()
-                                .color(tokens.text_primary),
-                        );
-                    });
-
-                    ui.add_space(14.0);
-
                     // Primary action button (one deliberate accent focal point)
-                    let add_btn_size = Vec2::new(ui.available_width(), 36.0);
+                    let add_btn_size = Vec2::new(ui.available_width(), tokens.scaled(36.0));
                     let (btn_rect, btn_resp) = ui.allocate_exact_size(add_btn_size, Sense::click());
                     btn_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add MEGA Link")
@@ -201,15 +165,15 @@ pub fn show_sidebar(
                         );
                     }
                     let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(btn_rect.left() + 20.0, btn_rect.center().y),
-                        Vec2::splat(15.0),
+                        egui::pos2(btn_rect.left() + 18.0, btn_rect.center().y),
+                        Vec2::splat(20.0),
                     );
                     paint_icon(ui.painter(), icon_rect, IconKind::Plus, tokens.accent_fg);
                     ui.painter().text(
                         egui::pos2(btn_rect.left() + 36.0, btn_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         "Add MEGA Link",
-                        egui::FontId::proportional(13.5),
+                        egui::FontId::proportional(tokens.px(14.5)),
                         tokens.accent_fg,
                     );
                     if btn_resp
@@ -277,9 +241,7 @@ pub fn show_sidebar(
                     };
                     item(ui, NavView::History, IconKind::History, "History", 0);
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
+                    ui.add_space(16.0);
 
                     let b = &badges;
                     item(
@@ -343,14 +305,29 @@ fn nav_item(
     tokens: &ThemeTokens,
 ) {
     let selected = *current == target;
-    let size = Vec2::new(ui.available_width(), 34.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = row(ui, icon, label, badge, selected, tokens);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
     });
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
+    if resp.clicked() {
+        *current = target;
+    }
+}
+
+/// Icon, label and count across the sidebar.
+fn row(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    badge: Option<usize>,
+    selected: bool,
+    tokens: &ThemeTokens,
+) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), tokens.scaled(34.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
 
     let bg = if selected && resp.hovered() {
         crate::ui::theme::blend(tokens.accent_tint, tokens.text_primary, 0.08)
@@ -379,19 +356,19 @@ fn nav_item(
     let fg = if selected {
         tokens.accent_text
     } else {
-        tokens.text_primary
+        tokens.text_secondary
     };
 
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 18.0, rect.center().y),
-        Vec2::splat(15.0),
+        Vec2::splat(20.0),
     );
     paint_icon(ui.painter(), icon_rect, icon, fg);
     ui.painter().text(
-        egui::pos2(rect.left() + 34.0, rect.center().y),
+        egui::pos2(rect.left() + 36.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(tokens.px(14.5)),
         if selected {
             tokens.text_primary
         } else {
@@ -404,7 +381,7 @@ fn nav_item(
             egui::pos2(rect.right() - 10.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             count.to_string(),
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(tokens.px(13.0)),
             if selected {
                 tokens.accent_text
             } else {
@@ -413,39 +390,5 @@ fn nav_item(
         );
     }
 
-    if resp.clicked() {
-        *current = target;
-    }
-}
-
-fn icon_button(
-    ui: &mut egui::Ui,
-    icon: IconKind,
-    tooltip: &str,
-    tokens: &ThemeTokens,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(tokens.control_radius as u8),
-            Stroke::new(1.5_f32, tokens.accent_text),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(tokens.control_radius as u8),
-            tokens.sidebar_hover,
-        );
-    }
-    paint_icon(
-        ui.painter(),
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
-        icon,
-        tokens.text_secondary,
-    );
-    resp.on_hover_text(tooltip)
+    resp
 }

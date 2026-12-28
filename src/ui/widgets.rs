@@ -1,4 +1,5 @@
 pub use crate::transfer::count;
+use crate::ui::fonts;
 use crate::ui::theme::{blend, shifted, ThemeTokens};
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 
@@ -20,8 +21,7 @@ pub fn checkbox(
     let galley = ui
         .painter()
         .layout(label.to_owned(), font, tokens.text_primary, wrap_width);
-    // Same height as other controls so a checkbox sits level with buttons beside it.
-    let height = galley.size().y.max(BOX).max(ui.spacing().interact_size.y);
+    let height = galley.size().y.max(BOX) + 8.0;
     let (rect, mut resp) = ui.allocate_exact_size(
         Vec2::new(BOX + GAP + galley.size().x, height),
         Sense::click(),
@@ -47,32 +47,17 @@ pub fn checkbox(
     let radius = CornerRadius::same((tokens.control_radius * 0.5).clamp(3.0, 6.0) as u8);
     let hovered = resp.hovered();
 
-    let mut fill = blend(tokens.surface, tokens.accent, t);
+    let mut fill = blend(tokens.control, tokens.accent, t);
     if hovered {
         let mark = if t > 0.5 {
             tokens.accent_fg
         } else {
             tokens.text_primary
         };
-        fill = shifted(fill, mark, 0.14);
+        fill = shifted(fill, mark, 0.18);
     }
-    let border = if t > 0.5 {
-        tokens.accent
-    } else if hovered {
-        tokens.accent_text
-    } else {
-        tokens.border
-    };
     let painter = ui.painter();
     painter.rect_filled(box_rect, radius, fill);
-    if t < 1.0 {
-        painter.rect_stroke(
-            box_rect,
-            radius,
-            Stroke::new(1.5_f32, border),
-            egui::StrokeKind::Inside,
-        );
-    }
 
     if t > 0.0 {
         // Check mark grows from the short stroke to the long one as the box fills.
@@ -186,7 +171,7 @@ pub fn slider<N: egui::emath::Numeric>(
         );
         let painter = ui.painter();
         let pill = CornerRadius::same((RAIL_H / 2.0) as u8);
-        painter.rect_filled(rail, pill, tokens.border);
+        painter.rect_filled(rail, pill, tokens.control);
         painter.rect_filled(
             Rect::from_min_max(rail.min, Pos2::new(cx, rail.max.y)),
             pill,
@@ -210,14 +195,13 @@ pub fn slider<N: egui::emath::Numeric>(
         }
     }
 
-    let number = ui.add(
-        egui::DragValue::new(value)
-            .range(range)
-            .speed(step)
-            .fixed_decimals(decimals)
-            .suffix(suffix),
-    );
-    changed |= named(number, &format!("{label}, exact value")).changed();
+    let exact = egui::DragValue::new(value)
+        .range(range)
+        .speed(step)
+        .fixed_decimals(decimals)
+        .suffix(suffix);
+    let name = format!("{label}, exact value");
+    changed |= crate::ui::field::number(ui, exact, &name).changed();
 
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value.to_f64(), label));
     if changed {
@@ -227,22 +211,30 @@ pub fn slider<N: egui::emath::Numeric>(
 }
 
 pub fn page_title(ui: &mut egui::Ui, tokens: &ThemeTokens, title: &str, subtitle: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .size(20.0)
-            .strong()
-            .color(tokens.text_primary),
-    );
+    // As tall as a row of buttons, so the title stays in place on pages that have some.
+    ui.horizontal(|ui| {
+        ui.set_min_height(ui.spacing().interact_size.y);
+        ui.label(
+            egui::RichText::new(title)
+                .font(fonts::medium(ui.ctx(), tokens.px(22.0)))
+                .color(tokens.text_primary),
+        );
+    });
     if !subtitle.is_empty() {
         muted(ui, tokens, subtitle);
     }
+    ui.add_space(4.0);
+}
+
+/// Gap below the last card of a page that scrolls.
+pub fn page_end(ui: &mut egui::Ui) {
+    ui.add_space(12.0);
 }
 
 pub fn section_title(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .size(14.5)
-            .strong()
+            .font(fonts::medium(ui.ctx(), tokens.px(15.5)))
             .color(tokens.text_primary),
     );
 }
@@ -250,19 +242,22 @@ pub fn section_title(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
 pub fn muted(ui: &mut egui::Ui, tokens: &ThemeTokens, text: impl Into<String>) -> egui::Response {
     ui.label(
         egui::RichText::new(text)
-            .size(12.5)
+            .size(tokens.px(13.5))
             .color(tokens.text_secondary),
     )
 }
 
 pub fn problem(ui: &mut egui::Ui, tokens: &ThemeTokens, text: impl Into<String>) {
-    ui.label(egui::RichText::new(text).size(12.5).color(tokens.danger));
+    ui.label(
+        egui::RichText::new(text)
+            .size(tokens.px(13.5))
+            .color(tokens.danger),
+    );
 }
 
 pub fn card<R>(ui: &mut egui::Ui, tokens: &ThemeTokens, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::NONE
         .fill(tokens.surface)
-        .stroke(Stroke::new(1.0_f32, tokens.border))
         .corner_radius(CornerRadius::same(tokens.card_radius as u8))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
@@ -276,19 +271,17 @@ pub fn card<R>(ui: &mut egui::Ui, tokens: &ThemeTokens, add: impl FnOnce(&mut eg
 /// also change when hovered and pressed.
 pub struct ColorButton {
     label: String,
-    /// Text and fill at rest, hovered and pressed.
-    texts: [Color32; 3],
+    text: Color32,
+    /// At rest, hovered and pressed.
     fills: [Color32; 3],
-    outline: Option<Color32>,
 }
 
 impl ColorButton {
     fn filled(label: String, fill: Color32, text: Color32) -> Self {
         Self {
             label,
-            texts: [text; 3],
+            text,
             fills: [fill, shifted(fill, text, 0.16), shifted(fill, text, 0.26)],
-            outline: None,
         }
     }
 }
@@ -297,15 +290,12 @@ impl egui::Widget for ColorButton {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let before = std::sync::Arc::clone(ui.style());
         let w = &mut ui.visuals_mut().widgets;
-        for (state, (fill, text)) in [&mut w.inactive, &mut w.hovered, &mut w.active]
+        for (state, fill) in [&mut w.inactive, &mut w.hovered, &mut w.active]
             .into_iter()
-            .zip(self.fills.into_iter().zip(self.texts))
+            .zip(self.fills)
         {
             state.weak_bg_fill = fill;
-            state.fg_stroke.color = text;
-            if let Some(color) = self.outline {
-                state.bg_stroke.color = color;
-            }
+            state.fg_stroke.color = self.text;
         }
         let resp = ui.button(self.label);
         ui.set_style(before);
@@ -318,16 +308,30 @@ pub fn primary_button(tokens: &ThemeTokens, label: impl Into<String>) -> ColorBu
     ColorButton::filled(label.into(), tokens.accent, tokens.accent_fg)
 }
 
-/// Outlined red button for actions that delete or stop something.
+/// Red-tinted button for actions that delete or stop something.
 pub fn danger_button(tokens: &ThemeTokens, label: impl Into<String>) -> ColorButton {
-    let tint = |amount| blend(tokens.surface, tokens.danger, amount);
-    let text = tokens.danger_on_tint();
     ColorButton {
         label: label.into(),
-        texts: [tokens.danger, text, text],
-        fills: [tint(0.0), tint(0.12), tint(0.2)],
-        outline: Some(tokens.danger),
+        text: tokens.danger_on_tint(),
+        fills: [0.18, 0.26, 0.32].map(|a| blend(tokens.surface, tokens.danger, a)),
     }
+}
+
+/// One of several choices next to each other. Returns true when it is clicked.
+pub fn choice(ui: &mut egui::Ui, tokens: &ThemeTokens, selected: bool, label: &str) -> bool {
+    let resp = if selected {
+        ui.add(ColorButton::filled(
+            label.into(),
+            tokens.chosen(),
+            tokens.text_primary,
+        ))
+    } else {
+        ui.button(label)
+    };
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+    });
+    resp.clicked()
 }
 
 /// Filled red button that confirms a destructive action.
@@ -351,18 +355,18 @@ pub fn form_row<R>(
     label: &str,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    const LABEL_W: f32 = 190.0;
+    let label_w = tokens.scaled(190.0);
     let inner = ui.horizontal(|ui| {
         let height = ui.spacing().interact_size.y;
         ui.allocate_ui_with_layout(
-            Vec2::new(LABEL_W, height),
+            Vec2::new(label_w, height),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.set_min_width(LABEL_W);
+                ui.set_min_width(label_w);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(label)
-                            .size(13.0)
+                            .size(tokens.px(14.0))
                             .color(tokens.text_secondary),
                     )
                     .wrap(),
@@ -432,13 +436,12 @@ pub fn tabs<T: PartialEq + Copy>(
 ) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
+        // Tight enough for the settings to fit in one line at the default window size.
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().button_padding.x = 10.0;
         for (value, label) in options {
             let selected = *current == *value;
-            let clicked = if selected {
-                ui.add(primary_button(tokens, *label)).clicked()
-            } else {
-                ui.button(*label).clicked()
-            };
+            let clicked = choice(ui, tokens, selected, label);
             if clicked && !selected {
                 *current = *value;
                 changed = true;
@@ -450,7 +453,7 @@ pub fn tabs<T: PartialEq + Copy>(
 
 /// Small filled tag, used for real properties such as a video's resolution.
 pub fn tag(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
-    let font = egui::FontId::proportional(11.0);
+    let font = egui::FontId::proportional(tokens.px(12.5));
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, tokens.text_primary);

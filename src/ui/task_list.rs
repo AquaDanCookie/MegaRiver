@@ -3,6 +3,7 @@ use crate::transfer::{
     format_bytes, format_eta, format_speed, TransferItem, TransferKind, TransferStatus,
     TransferStore,
 };
+use crate::ui::fonts;
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::sidebar::NavView;
 use crate::ui::theme::{blend, ThemeTokens};
@@ -49,9 +50,9 @@ pub enum TaskAction {
 }
 
 /// Square icon buttons on each transfer card.
-const ROW_BTN: f32 = 26.0;
+const ROW_BTN: f32 = 28.0;
 /// Card height used until the first card has been measured.
-const DEFAULT_CARD_H: f32 = 104.0;
+const DEFAULT_CARD_H: f32 = 94.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum HeaderStyle {
@@ -170,10 +171,9 @@ pub fn show_task_workspace(
     // (for example with the details panel open), so nothing ever overlaps.
     let (cancel_all, others) = buttons.split_last().expect("header buttons");
     let heading_text = RichText::new(heading)
-        .size(20.0)
-        .strong()
+        .font(fonts::medium(ui.ctx(), tokens.px(22.0)))
         .color(tokens.text_primary);
-    let heading_w = text_width(ui, heading, egui::FontId::proportional(20.0));
+    let heading_w = text_width(ui, heading, fonts::medium(ui.ctx(), tokens.px(22.0)));
     let gap = ui.spacing().item_spacing.x;
     let buttons_w: f32 = buttons
         .iter()
@@ -212,7 +212,7 @@ pub fn show_task_workspace(
         let search_resp = ui.add(
             egui::TextEdit::singleline(search_query)
                 .field()
-                .desired_width(280.0)
+                .desired_width(tokens.scaled(290.0))
                 .hint_text("Filter transfers by filename or status..."),
         );
         if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -245,7 +245,7 @@ pub fn show_task_workspace(
             count(held, "transfer"),
             if held == 1 { "it" } else { "them" }
         );
-        if banner(ui, tokens, tokens.border, &text, Some("Start All")) {
+        if banner(ui, tokens, tokens.text_secondary, &text, Some("Start All")) {
             actions.push(TaskAction::StartAllHeld);
         }
     }
@@ -342,8 +342,7 @@ pub fn banner(
     ui.add_space(8.0);
     let mut clicked = false;
     egui::Frame::NONE
-        .fill(blend(tokens.surface, color, 0.12))
-        .stroke(Stroke::new(1.0_f32, color))
+        .fill(blend(tokens.surface, color, 0.16))
         .corner_radius(CornerRadius::same(tokens.control_radius as u8))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -354,7 +353,7 @@ pub fn banner(
             });
             let text_w = (ui.available_width() - button_w).max(80.0);
             let galley = ui.fonts(|f| {
-                let font = egui::FontId::proportional(13.0);
+                let font = egui::FontId::proportional(tokens.px(14.0));
                 f.layout(text.to_owned(), font, tokens.text_primary, text_w)
             });
             ui.horizontal(|ui| {
@@ -394,13 +393,11 @@ fn header_button_width(ui: &egui::Ui, label: &str) -> f32 {
 }
 
 fn header_button(ui: &mut egui::Ui, b: &HeaderButton, tokens: &ThemeTokens) -> bool {
-    let resp = ui
-        .add_enabled_ui(b.enabled, |ui| match b.style {
-            HeaderStyle::Plain => ui.button(b.label),
-            HeaderStyle::On => ui.add(primary_button(tokens, b.label)),
-            HeaderStyle::Danger => ui.add(danger_button(tokens, b.label)),
-        })
-        .inner;
+    let resp = match b.style {
+        HeaderStyle::Plain => ui.add_enabled(b.enabled, egui::Button::new(b.label)),
+        HeaderStyle::On => ui.add_enabled(b.enabled, primary_button(tokens, b.label)),
+        HeaderStyle::Danger => ui.add_enabled(b.enabled, danger_button(tokens, b.label)),
+    };
     let resp = if b.enabled {
         resp.on_hover_text(b.tip)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -452,14 +449,13 @@ fn show_empty_state(
 
         ui.label(
             RichText::new(title)
-                .size(16.0)
-                .strong()
+                .font(fonts::medium(ui.ctx(), tokens.px(17.5)))
                 .color(tokens.text_primary),
         );
         ui.add_space(6.0);
         ui.label(
             RichText::new(subtitle)
-                .size(13.0)
+                .size(tokens.px(14.0))
                 .color(tokens.text_secondary),
         );
         if let Some((label, action)) = cta {
@@ -494,24 +490,15 @@ fn show_task_card(
     // on top of it and get their own hover and clicks.
     let scope = ui.scope_builder(UiBuilder::new().id_salt(item.id).sense(sense), |ui| {
         let card_hovered = ui.response().contains_pointer();
-        let fill = if selected && card_hovered {
-            tokens.selected_hover()
-        } else if selected {
-            tokens.surface_selected
-        } else {
-            tokens.surface
-        };
-        let border = if selected {
-            Stroke::new(1.25_f32, tokens.accent_text)
-        } else if card_hovered {
-            Stroke::new(1.0_f32, blend(tokens.border, tokens.text_secondary, 0.5))
-        } else {
-            Stroke::new(1.0_f32, tokens.border)
+        let fill = match (selected, card_hovered) {
+            (true, true) => tokens.selected_hover(),
+            (true, false) => tokens.surface_selected,
+            (false, true) => tokens.surface_hover,
+            (false, false) => tokens.surface,
         };
 
         egui::Frame::NONE
             .fill(fill)
-            .stroke(border)
             .corner_radius(CornerRadius::same(tokens.card_radius as u8))
             .inner_margin(Margin::same(tokens.row_padding as i8))
             .show(ui, |ui| {
@@ -522,7 +509,7 @@ fn show_task_card(
                         TransferKind::Download => IconKind::Download,
                         TransferKind::Upload => IconKind::Upload,
                     };
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                     paint_icon(ui.painter(), icon_rect, kind_icon, tokens.accent_text);
                     ui.add_space(4.0);
 
@@ -542,8 +529,7 @@ fn show_task_card(
                         };
                         ui.label(
                             RichText::new(status_label(item))
-                                .size(12.0)
-                                .strong()
+                                .font(fonts::medium(ui.ctx(), tokens.px(13.0)))
                                 .color(status_color),
                         );
                         ui.add_space(10.0);
@@ -555,8 +541,7 @@ fn show_task_card(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&item.name)
-                                        .size(14.0)
-                                        .strong()
+                                        .font(fonts::medium(ui.ctx(), tokens.px(15.0)))
                                         .color(tokens.text_primary),
                                 )
                                 .truncate()
@@ -609,7 +594,7 @@ fn show_task_card(
         for (label, action, danger) in menu_actions(item) {
             let text = RichText::new(label);
             let text = if danger {
-                text.color(tokens.danger)
+                text.color(tokens.danger_on_control())
             } else {
                 text
             };
@@ -627,50 +612,63 @@ fn show_task_card(
 
 /// Bottom line of a card: size and connections on the left, speed or reason on the right.
 fn card_details(ui: &mut egui::Ui, item: &TransferItem, tokens: &ThemeTokens) {
+    let small = |text: String, color| {
+        let text = RichText::new(text).size(tokens.px(13.0)).color(color);
+        egui::Label::new(text).truncate().selectable(false)
+    };
+    let size = format!(
+        "{} / {} ({:.1}%)",
+        format_bytes(item.completed_bytes),
+        format_bytes(item.total_bytes),
+        item.progress() * 100.0
+    );
+    let mut more = Vec::new();
+    if item.status == TransferStatus::Running {
+        if item.active_slots > 0 {
+            more.push(count(item.active_slots, "connection"));
+        }
+        if let Some(proxy) = &item.active_proxy {
+            more.push(format!("Proxy: {proxy}"));
+        }
+    }
+    if let Some(u) = &item.upload {
+        more.push(format!("To {}", u.account));
+    }
+    let more = |ui: &mut egui::Ui| {
+        for text in more {
+            ui.add(small(text, tokens.text_secondary));
+        }
+    };
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    ui.spacing_mut().interact_size.y = 0.0;
     ui.horizontal(|ui| {
-        let small = |t: String| RichText::new(t).size(12.0).color(tokens.text_secondary);
-        ui.label(small(format!(
-            "{} / {} ({:.1}%)",
-            format_bytes(item.completed_bytes),
-            format_bytes(item.total_bytes),
-            item.progress() * 100.0
-        )));
+        ui.add(small(size, tokens.text_secondary));
         if item.status == TransferStatus::Running {
-            if item.active_slots > 0 {
-                ui.label(small(count(item.active_slots, "connection")));
-            }
-            if let Some(proxy) = &item.active_proxy {
-                ui.label(small(format!("Proxy: {proxy}")));
-            }
-        }
-        if let Some(u) = &item.upload {
-            ui.label(small(format!("To {}", u.account)));
-        }
-        ui.add_space(12.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (text, color) = match (&item.status, &item.wait) {
-                (TransferStatus::Running, _) => (
-                    format!(
-                        "{}  ETA {}",
-                        format_speed(item.speed_bps),
-                        format_eta(item.eta_seconds())
-                    ),
-                    tokens.text_primary,
-                ),
-                (TransferStatus::Failed(err), _) => (err.clone(), tokens.danger),
-                (TransferStatus::Queued, Some(w)) if w.until > now() => (
-                    format!("{}. Next try in {}", w.reason, remaining(w.until)),
-                    tokens.text_secondary,
-                ),
-                _ => return,
-            };
-            // Long reasons are cut short; hovering shows the whole text.
-            ui.add(
-                egui::Label::new(RichText::new(text).size(12.0).color(color))
-                    .truncate()
-                    .selectable(false),
+            // The speed always fits; the rest is cut short when there is no room.
+            let speed = format!(
+                "{}  ETA {}",
+                format_speed(item.speed_bps),
+                format_eta(item.eta_seconds())
             );
-        });
+            ui.with_layout(right, |ui| {
+                ui.add(small(speed, tokens.text_primary));
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), more);
+            });
+            return;
+        }
+        more(ui);
+        let (text, color) = match (&item.status, &item.wait) {
+            (TransferStatus::Failed(err), _) => (err.clone(), tokens.danger),
+            (TransferStatus::Queued, Some(w)) if w.until > now() => (
+                format!("{}. Next try in {}", w.reason, remaining(w.until)),
+                tokens.text_secondary,
+            ),
+            _ => return,
+        };
+        ui.add_space(12.0);
+        // Long reasons are cut short; hovering shows the whole text.
+        ui.with_layout(right, |ui| ui.add(small(text, color)));
     });
 }
 
@@ -738,7 +736,7 @@ fn progress_bar(ui: &mut egui::Ui, item: &TransferItem, tokens: &ThemeTokens) {
     let (bar_rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_height), Sense::hover());
     let pill = bar_height / 2.0;
-    ui.painter().rect_filled(bar_rect, pill, tokens.bg);
+    ui.painter().rect_filled(bar_rect, pill, tokens.field);
     if progress > 0.0 {
         let fill_w = (bar_rect.width() * progress).max(bar_height);
         let fill_rect =
@@ -893,7 +891,7 @@ fn row_button(
     };
     paint_icon(
         ui.painter(),
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(19.0)),
         key.1,
         color,
     );
@@ -949,7 +947,7 @@ mod tests {
     impl Harness {
         fn new(width: f32, items: Vec<TransferItem>) -> Self {
             let mut cfg = AppConfig::default();
-            cfg.ui.font_scale = 0.85;
+            cfg.ui.text_scale = 0.85;
             let mut raw = egui::RawInput::default();
             raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 700.0)));
             let mut store = TransferStore::default();

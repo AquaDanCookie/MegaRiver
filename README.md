@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png?v=2" alt="MegaRiver transfer list with one finished and two running downloads">
+  <img src="docs/screenshot.png?v=3" alt="MegaRiver transfer list with finished, running, paused and queued downloads">
 </p>
 
 ---
@@ -61,6 +61,7 @@
 - **Security:** accounts, sessions, queue and history are encrypted on disk. The key is kept in the system keyring, in a private file, or behind a master password.
 - **Desktop:** tray icon, notifications, encrypted settings backup, a debug log without names or links.
 - **Appearance:** light and dark themes, six accent colors or your own, row density, corner radius and text size.
+- **Right-click menus** on transfers, accounts, files and every text field (Cut, Copy, Paste, Select All).
 
 `ffmpeg` and `ffprobe` are used for video badges and previews if they are installed.
 
@@ -129,21 +130,27 @@ MAIL_TEST_ADDRESS='...' MAIL_TEST_PASSWORD='...' cargo test --release -- --ignor
 
 The normal test run clicks every button in the app against a local stand-in for MEGA. It takes a minute or two and needs `ffmpeg`.
 
+This one saves a picture of every page with example data, in both themes. It needs a display, and a virtual one works:
+
+```bash
+PICTURES=/tmp/pictures xvfb-run -s "-screen 0 1920x1200x24" cargo test --release -- --ignored take_pictures
+```
+
 ## Screenshots
 
-Pictures were taken with a test account and example addresses.
+The pictures show example data.
 
 The Accounts page with one drive open:
 
-![Accounts page showing the files of a test account](docs/accounts.png?v=1)
+![Accounts page showing the files of a test account](docs/accounts.png?v=2)
 
 The SmartProxy page:
 
-![SmartProxy page with two example proxies](docs/smartproxy.png?v=2)
+![SmartProxy page with three example proxies](docs/smartproxy.png?v=3)
 
 Appearance settings: light or dark mode, accent color, row density, corner radius and text size:
 
-![Appearance settings](docs/settings.png?v=2)
+![Appearance settings](docs/settings.png?v=3)
 
 ## Known Limitations
 
@@ -161,3 +168,5 @@ Appearance settings: light or dark mode, accent color, row density, corner radiu
 ## License
 
 GPL-3.0-or-later, the same license as [MegaBasterd](https://github.com/tonikelope/megabasterd) by tonikelope, which MegaRiver is based on. See [LICENSE](LICENSE).
+
+The app includes the [Ubuntu](https://design.ubuntu.com/font) fonts (Ubuntu Font Licence 1.0) and icons from Google's [Material Icons](https://github.com/google/material-design-icons) (Apache License 2.0). Their licenses are in [assets/fonts](assets/fonts).

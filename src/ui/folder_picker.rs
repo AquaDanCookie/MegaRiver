@@ -7,7 +7,8 @@ use crate::mega::ResolvedMegaFile;
 use crate::transfer::format_bytes;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::tree::{tree_row, Check, TreeRow, ROW_H};
-use egui::{CornerRadius, RichText, Stroke};
+use crate::ui::FieldExt;
+use egui::{CornerRadius, RichText};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -272,7 +273,6 @@ pub fn show_window(
     tokens: &ThemeTokens,
 ) -> Option<PickerOutcome> {
     let mut outcome = None;
-    let mut open = true;
     let screen = ctx.screen_rect();
     let title = match picker.folders.get(0).map(|f| f.subfolders.as_slice()) {
         Some([only]) if picker.folders[0].files.is_empty() => {
@@ -283,9 +283,9 @@ pub fn show_window(
         }
         _ => "Download from MEGA folder".to_string(),
     };
-    egui::Window::new(title)
+    egui::Window::new(&title)
         .id(egui::Id::new("folder_picker"))
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(true)
         .default_size([760.0, (screen.height() - 160.0).clamp(320.0, 620.0)])
@@ -293,11 +293,12 @@ pub fn show_window(
         .max_height(screen.height() - 60.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
+            let close = crate::ui::dialogs::window_title(ui, tokens, &title);
             outcome = show_contents(ui, picker, smart_proxy, tokens);
+            if close {
+                outcome = Some(PickerOutcome::Cancel);
+            }
         });
-    if !open {
-        outcome = Some(PickerOutcome::Cancel);
-    }
     outcome
 }
 
@@ -312,7 +313,7 @@ fn show_contents(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Save to:")
-                .size(13.0)
+                .size(tokens.px(14.0))
                 .color(tokens.text_secondary),
         );
         // Right to left: the button first, then the path field takes exactly what's left.
@@ -326,7 +327,7 @@ fn show_contents(
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut dir)
-                        .margin(crate::ui::theme::FIELD_MARGIN)
+                        .field()
                         .desired_width(ui.available_width()),
                 )
                 .changed()
@@ -389,7 +390,7 @@ fn show_contents(
                         plural(picker.file_count(), "file"),
                         format_bytes(size)
                     ))
-                    .size(13.0)
+                    .size(tokens.px(14.0))
                     .color(tokens.text_secondary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -418,8 +419,7 @@ fn show_contents(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(tokens.bg)
-                .stroke(Stroke::new(1.0_f32, tokens.border))
+                .fill(tokens.field)
                 .corner_radius(CornerRadius::same(tokens.control_radius as u8))
                 .inner_margin(4),
         )

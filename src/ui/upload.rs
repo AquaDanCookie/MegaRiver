@@ -9,13 +9,13 @@ use crate::services::Core;
 use crate::transfer::format_bytes;
 use crate::transfer::scheduler::upload_item;
 use crate::transfer::upload::{part_count, plan, BatchOptions, Input};
+use crate::ui::dialogs::window_title;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::tree::{tree_row, Check, TreeRow, ROW_H};
 use crate::ui::widgets::{
     checkbox, count, fold, form_row, muted, named, primary_button, problem, section_title,
 };
 use crate::ui::FieldExt;
-use egui::Stroke;
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -286,11 +286,10 @@ impl UploadDialog {
                 }
             }
         }
-        let mut open = true;
         let mut close = false;
         let screen = ctx.screen_rect();
         egui::Window::new("New Upload")
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(true)
             .default_width((screen.width() - 80.0).min(700.0))
@@ -300,6 +299,7 @@ impl UploadDialog {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen.center())
             .show(ctx, |ui| {
+                close = window_title(ui, tokens, "New Upload");
                 egui::TopBottomPanel::bottom("upload_footer")
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                         top: 10,
@@ -323,7 +323,7 @@ impl UploadDialog {
                             });
                     });
             });
-        close || !open
+        close
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, core: &Arc<Core>, tokens: &ThemeTokens) -> bool {
@@ -452,8 +452,7 @@ impl UploadDialog {
         let mut act: Option<(usize, String, Act)> = None;
         let height = (rows.len() as f32 * ROW_H).clamp(ROW_H, 240.0);
         egui::Frame::NONE
-            .fill(tokens.bg)
-            .stroke(Stroke::new(1.0_f32, tokens.border))
+            .fill(tokens.field)
             .corner_radius(tokens.control_radius)
             .inner_margin(4)
             .show(ui, |ui| {
@@ -670,13 +669,12 @@ impl UploadDialog {
 
         ui.horizontal(|ui| {
             checkbox(ui, tokens, &mut self.split_files, "Split files over");
-            named(
-                ui.add(
-                    egui::DragValue::new(&mut self.split_mb)
-                        .range(1..=1_000_000)
-                        .speed(50)
-                        .suffix(" MB"),
-                ),
+            crate::ui::field::number(
+                ui,
+                egui::DragValue::new(&mut self.split_mb)
+                    .range(1..=1_000_000)
+                    .speed(50)
+                    .suffix(" MB"),
                 "Split size",
             );
             muted(

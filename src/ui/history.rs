@@ -6,12 +6,14 @@ use crate::transfer::format_bytes;
 use crate::transfer::scheduler::discard_partial;
 use crate::ui::accounts::AccountsUi;
 use crate::ui::dialogs::{Confirm, Dialogs};
+use crate::ui::fonts;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::widgets::{
-    cell, checkbox, count, danger_button, date_time, muted, named, page_title, section_title, tag,
+    cell, checkbox, choice, count, danger_button, date_time, muted, named, page_title,
+    section_title, tag,
 };
 use crate::ui::FieldExt;
-use egui::{Align, CornerRadius, RichText, Sense, Stroke, Vec2};
+use egui::{Align, CornerRadius, RichText, Sense, Vec2};
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -33,7 +35,7 @@ pub struct HistoryUi {
     retry: Vec<Uuid>,
 }
 
-const ROW: f32 = 50.0;
+const ROW: f32 = 52.0;
 
 impl HistoryUi {
     /// Returns true when the page wants to switch to Accounts.
@@ -77,7 +79,7 @@ impl HistoryUi {
                 (Filter::Kind(HistoryKind::Split), "Split and join"),
                 (Filter::Failed, "Failed or cancelled"),
             ] {
-                if ui.selectable_label(self.filter == f, label).clicked() {
+                if choice(ui, tokens, self.filter == f, label) {
                     self.filter = f;
                 }
             }
@@ -146,7 +148,7 @@ impl HistoryUi {
         ui.spacing_mut().item_spacing.y = 6.0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, ROW, shown.len(), |ui, range| {
+            .show_rows(ui, tokens.scaled(ROW), shown.len(), |ui, range| {
                 for e in &shown[range] {
                     jump |= self.row(ui, core, dialogs, accounts, e, tokens);
                 }
@@ -171,8 +173,10 @@ impl HistoryUi {
         e: &HistoryEntry,
         tokens: &ThemeTokens,
     ) -> bool {
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), tokens.scaled(ROW)),
+            Sense::hover(),
+        );
         let resp = ui.interact(rect, ui.id().with(e.id), Sense::click());
         let radius = CornerRadius::same(tokens.control_radius as u8);
         let fill = if resp.hovered() {
@@ -181,12 +185,6 @@ impl HistoryUi {
             tokens.surface
         };
         ui.painter().rect_filled(rect, radius, fill);
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, tokens.border),
-            egui::StrokeKind::Inside,
-        );
         let mut jump = false;
         let inner = rect.shrink2(Vec2::new(12.0, 0.0));
         ui.scope_builder(
@@ -220,12 +218,17 @@ impl HistoryUi {
                         };
                         (e.outcome.label(), color)
                     };
-                    ui.label(RichText::new(outcome).size(12.0).strong().color(color));
+                    ui.label(
+                        RichText::new(outcome)
+                            .font(fonts::medium(ui.ctx(), tokens.px(13.0)))
+                            .color(color),
+                    );
                     let left = ui.available_rect_before_wrap();
                     let half = left.height() / 2.0;
+                    let line = tokens.scaled(21.0);
                     let top = egui::Rect::from_min_size(
-                        left.min + Vec2::new(0.0, half - 21.0),
-                        Vec2::new(left.width() - 8.0, 21.0),
+                        left.min + Vec2::new(0.0, half - line),
+                        Vec2::new(left.width() - 8.0, line),
                     );
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -235,7 +238,9 @@ impl HistoryUi {
                             for l in &e.labels {
                                 tag(ui, tokens, l);
                             }
-                            let name = RichText::new(&e.name).size(13.5).color(tokens.text_primary);
+                            let name = RichText::new(&e.name)
+                                .size(tokens.px(14.5))
+                                .color(tokens.text_primary);
                             ui.add(egui::Label::new(name).truncate().selectable(false));
                         },
                     );
@@ -251,9 +256,9 @@ impl HistoryUi {
                     if !e.detail.is_empty() {
                         detail.push_str(&format!(". {}", e.detail));
                     }
-                    let bottom = top.translate(Vec2::new(0.0, 20.0));
+                    let bottom = top.translate(Vec2::new(0.0, line - 1.0));
                     let text = RichText::new(&detail)
-                        .size(12.0)
+                        .size(tokens.px(13.0))
                         .color(tokens.text_secondary);
                     cell(ui, bottom, text, Align::Min).on_hover_text(detail);
                 });
@@ -357,7 +362,7 @@ fn menu(
         dialogs.confirm = Some(remove_question(&[e]));
     } else if remote.is_some()
         && ui
-            .button(RichText::new("Delete from MEGA").color(tokens.danger))
+            .button(RichText::new("Delete from MEGA").color(tokens.danger_on_control()))
             .clicked()
     {
         if let (Some(h), Some(email)) = (remote, e.account.clone()) {

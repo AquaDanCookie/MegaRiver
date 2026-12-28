@@ -102,6 +102,7 @@ impl MegaRiverApp {
     /// Called for each new window, including one opened from the tray.
     pub fn window_opened(&mut self, ctx: &egui::Context) {
         self.core.set_repaint(ctx);
+        crate::ui::fonts::install(ctx);
         self.first_frame = true;
         self.after_close = AfterClose::Quit;
         self.requests.show.store(false, Ordering::Relaxed);
@@ -699,8 +700,8 @@ impl MegaRiverApp {
             .show(ctx, |ui| {
                 let frame = || {
                     egui::Frame::NONE
-                        .fill(tokens.surface)
-                        .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                        .fill(tokens.raised)
+                        .shadow(tokens.shadow())
                         .corner_radius(tokens.control_radius)
                         .inner_margin(egui::Margin::symmetric(14, 8))
                 };
@@ -708,7 +709,9 @@ impl MegaRiverApp {
                     for (_, text) in &self.toasts {
                         frame().show(ui, |ui| {
                             ui.set_max_width(480.0);
-                            let text = RichText::new(text).size(13.0).color(tokens.text_primary);
+                            let text = RichText::new(text)
+                                .size(tokens.px(14.0))
+                                .color(tokens.text_primary);
                             let mode = if text.text().chars().count() < 60 {
                                 egui::TextWrapMode::Extend
                             } else {
@@ -723,7 +726,9 @@ impl MegaRiverApp {
                                 ui.spinner();
                                 let label = job.label.lock().unwrap().clone();
                                 ui.label(
-                                    RichText::new(label).size(13.0).color(tokens.text_primary),
+                                    RichText::new(label)
+                                        .size(tokens.px(14.0))
+                                        .color(tokens.text_primary),
                                 );
                                 let cancelled = job.is_cancelled();
                                 let text = if cancelled { "Stopping" } else { "Cancel" };
@@ -748,6 +753,7 @@ impl MegaRiverApp {
             self.cfg.ui.zoom = ctx.zoom_factor();
             self.apply_config();
         }
+        crate::ui::field::catch_escape(ctx);
         self.tick();
         self.poll_clipboard();
         self.handle_events(ctx);
@@ -769,7 +775,7 @@ impl MegaRiverApp {
         // Everything sits inside one root panel; see window_frame::show_root.
         window_frame::show_root(ctx, &tokens, |root| {
             // Before the sidebar so the title bar spans the full window width.
-            window_frame::show_title_bar(root, "MegaRiver", &tokens);
+            window_frame::show_title_bar(root, &tokens);
             let badges = self.badges();
             let side = {
                 let store = self.core.store.read().unwrap();
@@ -803,12 +809,23 @@ impl MegaRiverApp {
             }
             let corners =
                 window_frame::outer_corners(ctx, &tokens, false, false, false, item.is_none());
+            // Pages of cards run to the window's edge and end with a gap of their own
+            // (widgets::page_end). The others hold lists that fill the page.
+            let page_bottom = match self.view {
+                NavView::Settings if self.settings.tab != SettingsTab::Log => 0,
+                NavView::Streaming | NavView::SmartProxy | NavView::Tools => 0,
+                NavView::Settings | NavView::Accounts => 20,
+                _ => 10,
+            };
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::NONE
                         .fill(tokens.bg)
                         .corner_radius(corners)
-                        .inner_margin(egui::Margin::same(20)),
+                        .inner_margin(egui::Margin {
+                            bottom: page_bottom,
+                            ..egui::Margin::same(20)
+                        }),
                 )
                 .show_inside(&mut window_frame::content_ui(root), |ui| {
                     // Each page keeps its own scroll position.
@@ -819,7 +836,6 @@ impl MegaRiverApp {
 
         self.dialogs.show(ctx, &self.core, &tokens);
         self.status_area(ctx, &tokens);
-        window_frame::paint_window_border(ctx, &tokens);
         window_frame::handle_resize_edges(ctx);
     }
 
@@ -871,6 +887,8 @@ fn set_paused(item: &mut crate::transfer::TransferItem, pause: Option<bool>) {
     };
 }
 
+#[cfg(test)]
+mod pictures;
 #[cfg(test)]
 mod walk;
 

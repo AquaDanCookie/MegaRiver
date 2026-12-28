@@ -38,6 +38,8 @@ struct Walk {
     /// The desktop asked the window to close.
     closing: bool,
     copied: String,
+    /// What the window answers to Cut, Copy and Paste requests in the next frame.
+    answers: Vec<Input>,
     seen: BTreeSet<String>,
     clicked: BTreeSet<String>,
     dir: PathBuf,
@@ -80,6 +82,7 @@ impl Walk {
             maximized: false,
             closing: false,
             copied: String::new(),
+            answers: Vec::new(),
             seen: BTreeSet::new(),
             clicked: BTreeSet::new(),
             dir,
@@ -160,8 +163,9 @@ impl Walk {
         (page, dialog)
     }
 
-    fn frame(&mut self, events: Vec<Input>) {
+    fn frame(&mut self, mut events: Vec<Input>) {
         self.time += 0.1;
+        events.splice(0..0, std::mem::take(&mut self.answers));
         let before = (self.places(), self.app.dialogs.active);
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE)),
@@ -178,6 +182,8 @@ impl Walk {
         if std::mem::take(&mut self.closing) {
             window.events.push(egui::ViewportEvent::Close);
         }
+        // As wide as this frame draws it; a click in it can change the scale.
+        let sidebar = 232.0 * self.app.cfg.ui.text_scale.max(1.0);
         let app = &mut self.app;
         let out = self.ctx.clone().run(raw, |ctx| app.frame(ctx));
         for command in &out.platform_output.commands {
@@ -187,6 +193,17 @@ impl Walk {
         }
         for view in out.viewport_output.values() {
             self.commands.extend(view.commands.iter().cloned());
+            for command in &view.commands {
+                match command {
+                    ViewportCommand::RequestCut => self.answers.push(Input::Cut),
+                    ViewportCommand::RequestCopy => self.answers.push(Input::Copy),
+                    ViewportCommand::RequestPaste => {
+                        let text = CLIPBOARD.with_borrow(String::clone);
+                        self.answers.push(Input::Paste(text));
+                    }
+                    _ => {}
+                }
+            }
         }
         let nodes: std::collections::HashMap<u64, _> = out
             .platform_output
@@ -241,10 +258,10 @@ impl Walk {
                 continue;
             }
             let place = match order {
-                Order::Background if w.rect.bottom() <= 40.0 => "Title bar",
-                Order::Background if w.rect.right() <= 232.0 => "Sidebar",
+                Order::Background if w.rect.bottom() <= 48.0 => "Title bar",
+                Order::Background if w.rect.right() <= sidebar => "Sidebar",
                 Order::Background
-                    if role == Role::Button
+                    if role == Role::RadioButton
                         && self.app.view == NavView::Settings
                         && tabs.contains(&node.label().unwrap_or("")) =>
                 {
@@ -629,6 +646,75 @@ fn frame_controls(w: &mut Walk) {
     }
 }
 
+/// The right-click menu of text and number fields.
+fn text_menus(w: &mut Walk) {
+    let pick = |w: &mut Walk, at: Pos2, entry: &str| {
+        w.over = "Text menu".into();
+        w.press(at, PointerButton::Secondary);
+        w.click(entry);
+        w.over = "?".into();
+        w.frames(2);
+    };
+    let field = |w: &Walk, role: Role| {
+        let found = w.controls.iter().find(|c| c.role == role);
+        found.expect("a field").rect
+    };
+    w.go("All Transfers", NavView::AllTransfers);
+    let search = field(w, Role::TextInput);
+    let text = search.left_center() + egui::vec2(20.0, 0.0);
+    CLIPBOARD.with_borrow_mut(|c| *c = "holiday".into());
+    pick(w, text, "Paste");
+    assert_eq!(w.app.search, "holiday");
+    w.over = "Text menu".into();
+    w.press(text, PointerButton::Secondary);
+    let copy = w.controls.iter().find(|c| c.label == "Copy").unwrap();
+    assert!(!copy.enabled, "nothing is selected yet");
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(!w.has("Paste") && w.app.search == "holiday");
+    // The next right click lands on the selected text and must keep the selection.
+    pick(w, text, "Select All");
+    w.copied.clear();
+    pick(w, text, "Copy");
+    assert_eq!(
+        (w.copied.as_str(), w.app.search.as_str()),
+        ("holiday", "holiday")
+    );
+    w.copied.clear();
+    pick(w, text, "Cut");
+    assert_eq!((w.copied.as_str(), w.app.search.as_str()), ("holiday", ""));
+
+    // Passwords can be pasted but not copied out.
+    w.go("Settings", NavView::Settings);
+    w.tab("Security", SettingsTab::Security);
+    let password = field(w, Role::PasswordInput).left_center() + egui::vec2(20.0, 0.0);
+    pick(w, password, "Paste");
+    pick(w, password, "Select All");
+    w.over = "Text menu".into();
+    w.press(password, PointerButton::Secondary);
+    for label in ["Cut", "Copy"] {
+        let entry = w.controls.iter().find(|c| c.label == label).unwrap();
+        assert!(!entry.enabled, "{label} works on a password");
+    }
+    w.key(Key::Escape, Modifiers::NONE);
+    w.press(password, PointerButton::Primary);
+    w.key(Key::A, Modifiers::COMMAND);
+    w.key(Key::Delete, Modifiers::NONE);
+
+    w.tab("Downloads", SettingsTab::Downloads);
+    let limit = w.find("Speed limit (0 = none)")[0].rect.center();
+    let before = w.cfg().download_speed_limit_kbps;
+    w.copied.clear();
+    pick(w, limit, "Copy");
+    assert_eq!(w.copied, before.to_string());
+    CLIPBOARD.with_borrow_mut(|c| *c = "750".into());
+    pick(w, limit, "Paste");
+    w.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(w.cfg().download_speed_limit_kbps, 750);
+    w.app.cfg.download_speed_limit_kbps = before;
+    w.app.apply_config();
+    CLIPBOARD.with_borrow_mut(String::clear);
+}
+
 fn new_download(w: &mut Walk) {
     let link = w.fake.add_public_file("Notes.txt", &data(2_000));
     w.file("links.dlc", link.as_bytes());
@@ -829,17 +915,17 @@ fn settings(w: &mut Walk) {
         w.at(c.label(), nth, PointerButton::Primary);
         assert_eq!(w.cfg().ui.corner_style, c);
     }
-    let before = w.cfg().ui.font_scale;
+    let before = w.cfg().ui.text_scale;
     w.click("Text scale");
-    assert_ne!(w.cfg().ui.font_scale, before);
+    assert_ne!(w.cfg().ui.text_scale, before);
     w.click("Text scale, exact value");
     w.key(Key::A, Modifiers::COMMAND);
     w.frame(vec![Input::Text("1.1".into())]);
     w.key(Key::Enter, Modifiers::NONE);
-    assert!((w.cfg().ui.font_scale - 1.1).abs() < 0.01);
+    assert!((w.cfg().ui.text_scale - 1.1).abs() < 0.01);
     w.switch("Show 60s speed graph in sidebar", |c| c.ui.show_speed_graph);
     w.click("Reset Appearance to Defaults");
-    assert_eq!(w.cfg().ui.font_scale, 1.0);
+    assert_eq!(w.cfg().ui.text_scale, 1.0);
 
     w.tab("General Proxy", SettingsTab::Proxy);
     w.click("New Proxy");
@@ -2286,6 +2372,7 @@ fn walk() {
     ];
     w.sign_in();
     frame_controls(&mut w);
+    text_menus(&mut w);
     new_download(&mut w);
     settings(&mut w);
     transfers(&mut w);

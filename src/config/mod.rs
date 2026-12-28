@@ -116,7 +116,11 @@ pub struct UiCustomization {
     pub density: DensityMode,
     pub corner_style: CornerStyle,
     pub show_speed_graph: bool,
-    pub font_scale: f32,
+    /// Size of all text, 1.0 being the normal size.
+    pub text_scale: f32,
+    /// Text scale up to 0.3.0, which left most labels as they were. See `migrate`.
+    #[serde(skip_serializing)]
+    pub font_scale: Option<f32>,
     pub zoom: f32,
 }
 
@@ -129,7 +133,8 @@ impl Default for UiCustomization {
             density: DensityMode::Standard,
             corner_style: CornerStyle::Standard,
             show_speed_graph: true,
-            font_scale: 1.0,
+            text_scale: 1.0,
+            font_scale: None,
             zoom: 1.0,
         }
     }
@@ -562,6 +567,11 @@ impl AppConfig {
                 ..Default::default()
             };
         }
+        // The old scale only reached some of the text, so a smaller value would now shrink
+        // labels it never touched. Larger ones are kept.
+        if let Some(old) = self.ui.font_scale.take() {
+            self.ui.text_scale = old.max(1.0);
+        }
         let legacy = std::mem::take(&mut self.smart_proxy.remote_list_url);
         let legacy = legacy.trim();
         let sources = &mut self.smart_proxy.remote_sources;
@@ -604,6 +614,22 @@ mod tests {
         assert_eq!(cfg.accounts[0].email, "me@example.com");
         let saved = serde_json::to_string(&cfg).unwrap();
         assert!(!saved.contains("custom_proxy") && !saved.contains("me@example.com"));
+    }
+
+    #[test]
+    fn only_an_enlarged_text_scale_carries_over() {
+        for (old, new) in [(0.85, 1.0), (1.2, 1.2)] {
+            let raw = format!(r#"{{ "ui": {{ "font_scale": {old} }} }}"#);
+            let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap();
+            cfg.migrate();
+            assert_eq!(cfg.ui.text_scale, new);
+            // The next start must not touch a smaller scale chosen since.
+            cfg.ui.text_scale = 0.9;
+            let saved = serde_json::to_string(&cfg).unwrap();
+            let mut cfg: AppConfig = serde_json::from_str(&saved).unwrap();
+            cfg.migrate();
+            assert_eq!(cfg.ui.text_scale, 0.9);
+        }
     }
 
     #[test]

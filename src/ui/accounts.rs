@@ -13,8 +13,8 @@ use crate::ui::folder_picker::natural_cmp;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::tree::{tree_row, TreeRow, ROW_H};
 use crate::ui::widgets::{
-    button_row, card, cell, checkbox, count, date_time, focus_first, muted, named, page_title,
-    primary_button, problem, secret_field, section_title,
+    button_row, card, cell, checkbox, choice, count, date_time, focus_first, muted, named,
+    page_title, primary_button, problem, secret_field, section_title,
 };
 use crate::ui::FieldExt;
 use egui::{Align, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
@@ -321,19 +321,24 @@ impl AccountsUi {
                 field.request_focus();
             }
             for (sort, label) in [(Sort::Email, "By email"), (Sort::Free, "By free space")] {
-                if ui.selectable_label(self.sort == sort, label).clicked() {
+                if choice(ui, tokens, self.sort == sort, label) {
                     self.sort = sort;
                 }
             }
             checkbox(ui, tokens, &mut self.only_available, "Hide failed");
-            muted(
-                ui,
-                tokens,
-                if list.iter().any(|a| a.space.is_some()) {
-                    format!("{} of {all}, {} free", list.len(), format_bytes(free))
-                } else {
-                    format!("{} of {all}", list.len())
-                },
+            let total = if list.iter().any(|a| a.space.is_some()) {
+                format!("{} of {all}, {} free", list.len(), format_bytes(free))
+            } else {
+                format!("{} of {all}", list.len())
+            };
+            // Moves to the next line as a whole when there is no room.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(total)
+                        .size(tokens.px(13.5))
+                        .color(tokens.text_secondary),
+                )
+                .extend(),
             );
         });
         ui.horizontal(|ui| {
@@ -394,12 +399,6 @@ impl AccountsUi {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let radius = CornerRadius::same(tokens.card_radius as u8);
         ui.painter().rect_filled(rect, radius, tokens.surface);
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, tokens.border),
-            egui::StrokeKind::Inside,
-        );
         let inner = rect.shrink(8.0);
         // A detached child, so the pane itself decides where the next one starts.
         let mut child = ui.new_child(
@@ -433,7 +432,7 @@ impl AccountsUi {
         list: &[Account],
         tokens: &ThemeTokens,
     ) {
-        const H: f32 = 46.0;
+        let row_h = tokens.scaled(46.0);
         if list.is_empty() {
             muted(ui, tokens, "No account matches the filter.");
             return;
@@ -442,11 +441,13 @@ impl AccountsUi {
         egui::ScrollArea::vertical()
             .id_salt("account_rows")
             .auto_shrink([false, false])
-            .show_rows(ui, H, list.len(), |ui, range| {
+            .show_rows(ui, row_h, list.len(), |ui, range| {
                 for a in &list[range] {
                     let id = ui.id().with(("account", &a.email));
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), H), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), row_h),
+                        Sense::hover(),
+                    );
                     let resp = ui.interact(rect, id, Sense::click());
                     resp.widget_info(|| {
                         egui::WidgetInfo::selected(
@@ -478,7 +479,7 @@ impl AccountsUi {
                     let mut ticked = self.checked.contains(&a.email);
                     let tick = egui::Rect::from_min_size(
                         rect.min + Vec2::new(8.0, 0.0),
-                        Vec2::new(20.0, H),
+                        Vec2::new(20.0, row_h),
                     );
                     let changed = ui
                         .scope_builder(
@@ -507,9 +508,9 @@ impl AccountsUi {
                     };
                     cell(
                         ui,
-                        line(4.0, 20.0),
+                        line(tokens.scaled(4.0), tokens.scaled(20.0)),
                         RichText::new(&a.email)
-                            .size(13.0)
+                            .size(tokens.px(14.0))
                             .color(tokens.text_primary),
                         Align::Min,
                     );
@@ -520,8 +521,8 @@ impl AccountsUi {
                     };
                     cell(
                         ui,
-                        line(24.0, 18.0),
-                        RichText::new(space).size(11.5).color(color),
+                        line(tokens.scaled(24.0), tokens.scaled(18.0)),
+                        RichText::new(space).size(tokens.px(13.0)).color(color),
                         Align::Min,
                     );
                     if resp.clicked() {
@@ -616,7 +617,7 @@ impl AccountsUi {
                 shown: false,
             });
         } else if ui
-            .button(RichText::new("Empty account").color(tokens.danger))
+            .button(RichText::new("Empty account").color(tokens.danger_on_control()))
             .clicked()
         {
             self.confirm_empty(core, dialogs, &email, false);
@@ -1030,8 +1031,12 @@ impl AccountsUi {
                 _ => String::new(),
             };
             ui.add(
-                egui::Label::new(RichText::new(text).size(12.0).color(tokens.text_secondary))
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(tokens.px(13.0))
+                        .color(tokens.text_secondary),
+                )
+                .truncate(),
             );
         });
         if let Some(clip) = &self.clip {
@@ -1075,7 +1080,7 @@ impl AccountsUi {
                 .is_some_and(|n| matches!(n.kind, NodeKind::File | NodeKind::Folder))
         });
         let in_trash = |h: &String| tree.is_inside(h, &tree.trash);
-        let danger = |s: &str| RichText::new(s.to_string()).color(tokens.danger);
+        let danger = |s: &str| RichText::new(s.to_string()).color(tokens.danger_on_control());
 
         if let Some(folder) = single.filter(|n| n.is_dir() && !in_trash(&n.handle)) {
             if ui.button("Upload here").clicked() {
@@ -1364,7 +1369,7 @@ impl AccountsUi {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(key.as_str())
-                        .size(16.0)
+                        .size(tokens.px(17.5))
                         .color(tokens.text_primary),
                 );
                 ui.add_space(6.0);
@@ -1745,7 +1750,9 @@ fn mail_view(ui: &mut egui::Ui, core: &Arc<Core>, v: &mut MailView, tokens: &The
                             match &m.body {
                                 Some(b) => {
                                     ui.label(
-                                        RichText::new(b).size(13.0).color(tokens.text_primary),
+                                        RichText::new(b)
+                                            .size(tokens.px(14.0))
+                                            .color(tokens.text_primary),
                                     );
                                 }
                                 None => {

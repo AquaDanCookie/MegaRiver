@@ -8,8 +8,8 @@ use crate::tools::{find_parts, split_file, Checksum};
 use crate::transfer::format_bytes;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::widgets::{
-    card, checkbox, count, form_row, muted, named, page_title, path_row, primary_button, problem,
-    section_title,
+    card, checkbox, count, form_row, muted, page_end, page_title, path_row, primary_button,
+    problem, section_title,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,11 @@ impl Work {
         }
         match &self.result {
             Some(Ok(t)) => {
-                ui.label(egui::RichText::new(t).size(12.5).color(tokens.success));
+                ui.label(
+                    egui::RichText::new(t)
+                        .size(tokens.px(13.5))
+                        .color(tokens.success),
+                );
             }
             Some(Err(e)) => problem(ui, tokens, e),
             None => {}
@@ -88,6 +92,7 @@ impl ToolsUi {
                 card(ui, tokens, |ui| self.join_card(ui, core, tokens));
                 ui.add_space(8.0);
                 card(ui, tokens, |ui| containers(ui, core, tokens));
+                page_end(ui);
             });
     }
 
@@ -113,13 +118,12 @@ impl ToolsUi {
                 path_row(ui, &mut self.split_dir, "Folder", true)
             });
             form_row(ui, tokens, "Part size", |ui| {
-                named(
-                    ui.add(
-                        egui::DragValue::new(&mut self.split_mb)
-                            .range(1..=1_000_000)
-                            .speed(10)
-                            .suffix(" MB"),
-                    ),
+                crate::ui::field::number(
+                    ui,
+                    egui::DragValue::new(&mut self.split_mb)
+                        .range(1..=1_000_000)
+                        .speed(10)
+                        .suffix(" MB"),
                     "Part size",
                 );
             });

@@ -3,6 +3,9 @@ use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Style, Visuals};
 
 pub const FIELD_MARGIN: Margin = Margin::symmetric(10, 8);
 
+/// Smallest font size used anywhere, whatever the text scale.
+const MIN_TEXT: f32 = 12.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     pub bg: Color32,
@@ -12,7 +15,13 @@ pub struct ThemeTokens {
     /// Hover fill on the sidebar, whose background is darker than a card in the light theme.
     pub sidebar_hover: Color32,
     pub surface_selected: Color32,
-    pub border: Color32,
+    /// Menus, dialogs and messages, which float above the page.
+    pub raised: Color32,
+    /// Buttons, unticked checkboxes and other things to click. Also empty rails and bars.
+    pub control: Color32,
+    pub control_hover: Color32,
+    /// Sunken areas: text fields, file trees, progress tracks.
+    pub field: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     /// Fill color for buttons, selected tabs, progress and the speed line.
@@ -30,23 +39,25 @@ pub struct ThemeTokens {
     pub control_radius: f32,
     pub row_padding: f32,
     pub item_spacing: f32,
+    text_scale: f32,
 }
 
 impl ThemeTokens {
     pub fn from_customization(ui_cfg: &UiCustomization) -> Self {
         let is_dark = ui_cfg.theme_mode == ThemeMode::Dark;
+        let text_scale = ui_cfg.text_scale.clamp(0.85, 1.35);
         let accent = resolve_accent(ui_cfg.accent_preset, ui_cfg.custom_accent_rgb, is_dark);
         let accent_fg = best_text_on(accent);
         let (bg, sidebar_bg, surface) = if is_dark {
             (
-                Color32::from_rgb(20, 21, 23),
-                Color32::from_rgb(27, 28, 32),
-                Color32::from_rgb(34, 36, 41),
+                Color32::from_rgb(22, 23, 26),
+                Color32::from_rgb(28, 29, 33),
+                Color32::from_rgb(36, 38, 43),
             )
         } else {
             (
-                Color32::from_rgb(246, 245, 243),
-                Color32::from_rgb(236, 234, 230),
+                Color32::from_rgb(244, 242, 239),
+                Color32::from_rgb(234, 231, 226),
                 Color32::from_rgb(255, 255, 255),
             )
         };
@@ -77,7 +88,10 @@ impl ThemeTokens {
                 surface_hover: Color32::from_rgb(48, 51, 60),
                 sidebar_hover: Color32::from_rgb(42, 45, 52),
                 surface_selected,
-                border: Color32::from_rgb(50, 53, 61),
+                raised: Color32::from_rgb(43, 45, 51),
+                control: Color32::from_rgb(56, 59, 68),
+                control_hover: Color32::from_rgb(70, 74, 85),
+                field: Color32::from_rgb(14, 15, 17),
                 text_primary: Color32::from_rgb(241, 240, 238),
                 text_secondary: Color32::from_rgb(168, 164, 158),
                 accent,
@@ -91,6 +105,7 @@ impl ThemeTokens {
                 control_radius: ui_cfg.corner_style.control_radius(),
                 row_padding: ui_cfg.density.row_padding(),
                 item_spacing: ui_cfg.density.item_spacing(),
+                text_scale,
             }
         } else {
             Self {
@@ -100,7 +115,10 @@ impl ThemeTokens {
                 surface_hover: Color32::from_rgb(237, 233, 227),
                 sidebar_hover: Color32::from_rgb(222, 218, 211),
                 surface_selected,
-                border: Color32::from_rgb(220, 216, 210),
+                raised: Color32::from_rgb(255, 255, 255),
+                control: Color32::from_rgb(220, 214, 206),
+                control_hover: Color32::from_rgb(205, 198, 188),
+                field: Color32::from_rgb(230, 227, 221),
                 text_primary: Color32::from_rgb(28, 27, 25),
                 text_secondary: Color32::from_rgb(92, 88, 82),
                 accent,
@@ -114,15 +132,49 @@ impl ThemeTokens {
                 control_radius: ui_cfg.corner_style.control_radius(),
                 row_padding: ui_cfg.density.row_padding(),
                 item_spacing: ui_cfg.density.item_spacing(),
+                text_scale,
             }
+        }
+    }
+
+    /// Font size at the chosen text scale. Never small enough to be hard to read.
+    pub fn px(&self, size: f32) -> f32 {
+        (size * self.text_scale).max(MIN_TEXT)
+    }
+
+    /// Height or width of something fixed that holds text, grown along with larger text.
+    pub fn scaled(&self, length: f32) -> f32 {
+        (length * self.text_scale.max(1.0)).round()
+    }
+
+    /// Fill of the chosen one of several buttons next to each other.
+    pub fn chosen(&self) -> Color32 {
+        blend(self.surface, self.accent, 0.42)
+    }
+
+    /// Lifts menus, dialogs and messages off the page below them.
+    pub fn shadow(&self) -> Shadow {
+        let dark = relative_luminance(self.surface) < 0.5;
+        Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(if dark { 130 } else { 50 }),
         }
     }
 
     /// Red text for the red-tinted fill of a hovered or pressed danger button.
     pub fn danger_on_tint(&self) -> Color32 {
-        let tints = [0.12, 0.2].map(|a| blend(self.surface, self.danger, a));
+        let tints = [0.18, 0.26, 0.32].map(|a| blend(self.surface, self.danger, a));
         let is_dark = relative_luminance(self.surface) < 0.5;
         readable_on(self.danger, &tints, is_dark)
+    }
+
+    /// Red text for menu entries and other plain buttons, hovered or not.
+    pub fn danger_on_control(&self) -> Color32 {
+        let fills = [self.raised, self.control, self.control_hover];
+        let is_dark = relative_luminance(self.surface) < 0.5;
+        readable_on(self.danger, &fills, is_dark)
     }
 
     /// Fill of a selected row or chip while the pointer is on it.
@@ -148,55 +200,42 @@ impl ThemeTokens {
         };
 
         visuals.panel_fill = self.bg;
-        visuals.window_fill = self.surface;
+        visuals.window_fill = self.raised;
         visuals.faint_bg_color = self.sidebar_bg;
-        visuals.extreme_bg_color = self.bg;
+        visuals.extreme_bg_color = self.field;
         // No override_text_color: egui applies it to placeholder (hint) text too, which then
         // looked exactly like typed text. Labels and typed text get text_primary from the
         // widget fg_stroke colors below; hints fall back to egui's dimmed weak_text_color.
         visuals.window_corner_radius = CornerRadius::same(self.card_radius as u8);
-        visuals.window_stroke = Stroke::new(1.0_f32, self.border);
-        visuals.window_shadow = Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(if ui_cfg.theme_mode == ThemeMode::Dark {
-                90
-            } else {
-                28
-            }),
-        };
+        visuals.window_stroke = Stroke::NONE;
+        visuals.window_shadow = self.shadow();
+        visuals.popup_shadow = self.shadow();
 
         // Visible keyboard focus indicator and selection accent (R-32).
         visuals.selection.bg_fill = self.accent_tint;
         visuals.selection.stroke = Stroke::new(1.5_f32, self.accent_text);
         visuals.hyperlink_color = self.accent_text;
 
-        let ctrl_r = CornerRadius::same(self.control_radius as u8);
-        visuals.menu_corner_radius = ctrl_r;
-        visuals.widgets.noninteractive.bg_fill = self.surface;
-        visuals.widgets.noninteractive.weak_bg_fill = self.surface;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
-        visuals.widgets.noninteractive.corner_radius = ctrl_r;
-
-        visuals.widgets.inactive.bg_fill = self.surface;
-        visuals.widgets.inactive.weak_bg_fill = self.surface;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
-        visuals.widgets.inactive.corner_radius = ctrl_r;
-
-        visuals.widgets.hovered.bg_fill = self.surface_hover;
-        visuals.widgets.hovered.weak_bg_fill = self.surface_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.accent_text);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
-        visuals.widgets.hovered.corner_radius = ctrl_r;
-
-        visuals.widgets.active.bg_fill = self.surface_selected;
-        visuals.widgets.active.weak_bg_fill = self.surface_selected;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.accent_text);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
-        visuals.widgets.active.corner_radius = ctrl_r;
+        // Nothing has an outline: fills tell surfaces and controls apart. Only the widget
+        // with the keyboard focus gets a ring, which egui takes from `active`.
+        let radius = CornerRadius::same(self.control_radius as u8);
+        visuals.menu_corner_radius = radius;
+        let focus = Stroke::new(1.5_f32, self.accent_text);
+        let w = &mut visuals.widgets;
+        for (state, fill, outline) in [
+            (&mut w.noninteractive, self.surface, Stroke::NONE),
+            (&mut w.inactive, self.control, Stroke::NONE),
+            (&mut w.hovered, self.control_hover, Stroke::NONE),
+            (&mut w.active, self.control_hover, focus),
+            (&mut w.open, self.control_hover, Stroke::NONE),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = outline;
+            state.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
+            state.corner_radius = radius;
+            state.expansion = 0.0;
+        }
 
         style.visuals = visuals;
         style.spacing.item_spacing = egui::vec2(self.item_spacing, self.item_spacing);
@@ -204,10 +243,17 @@ impl ThemeTokens {
         style.spacing.button_padding = egui::vec2(12.0, 8.0);
         style.spacing.window_margin = Margin::same(16);
 
-        let scale = ui_cfg.font_scale.clamp(0.85, 1.35);
-        for font_id in style.text_styles.values_mut() {
-            font_id.size *= scale;
-        }
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, 12.5, FontFamily::Proportional),
+            (TextStyle::Body, 14.0, FontFamily::Proportional),
+            (TextStyle::Button, 14.0, FontFamily::Proportional),
+            (TextStyle::Heading, 20.0, FontFamily::Proportional),
+            (TextStyle::Monospace, 13.0, FontFamily::Monospace),
+        ]
+        .into_iter()
+        .map(|(style, size, family)| (style, FontId::new(self.px(size), family)))
+        .collect();
 
         // One control height for text fields, buttons, dropdowns and chips, so a row that
         // mixes them lines up. A single-line field is one body text row plus FIELD_MARGIN
@@ -383,12 +429,22 @@ mod tests {
                         );
                     }
                 }
-                let tint = blend(t.surface, t.danger, 0.2);
+                assert!(
+                    contrast_ratio(t.text_primary, t.chosen()) >= 4.5,
+                    "Chosen button failed for {mode:?}/{preset:?}"
+                );
+                let tint = blend(t.surface, t.danger, 0.32);
                 assert!(
                     contrast_ratio(t.danger_on_tint(), tint) >= 4.5,
                     "{mode:?} danger hover"
                 );
-                for bg in [t.surface_hover, t.sidebar_hover, t.selected_hover()] {
+                for bg in [
+                    t.surface_hover,
+                    t.sidebar_hover,
+                    t.selected_hover(),
+                    t.raised,
+                    t.field,
+                ] {
                     assert!(
                         contrast_ratio(t.text_primary, bg) >= 4.5
                             && contrast_ratio(t.text_secondary, bg) >= 4.5,

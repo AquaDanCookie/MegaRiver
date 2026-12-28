@@ -2,14 +2,15 @@
 //! main.rs). The compositor still does the actual moving and resizing: we only tell it
 //! when a drag or edge-resize starts, so snapping and tiling keep working.
 
+use crate::ui::fonts;
 use crate::ui::icons::{paint_icon, IconKind};
-use crate::ui::theme::ThemeTokens;
+use crate::ui::theme::{ThemeTokens, MEGABASTERD_RED};
 use egui::{
-    Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, ResizeDirection, Sense,
-    Stroke, Vec2, ViewportCommand,
+    Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, ResizeDirection, Sense, Vec2,
+    ViewportCommand,
 };
 
-pub const TITLE_BAR_HEIGHT: f32 = 36.0;
+pub const TITLE_BAR_HEIGHT: f32 = 44.0;
 const CONTROL_WIDTH: f32 = 46.0;
 /// Fixed rather than `tokens.danger`: the dark theme's danger red is too light for a white
 /// glyph (about 2.9:1). This one gives white 5.6:1 in both themes.
@@ -120,11 +121,12 @@ pub fn take_hide_request(ctx: &egui::Context) -> bool {
         .unwrap_or(false)
 }
 
-pub fn show_title_bar(parent: &mut egui::Ui, title: &str, tokens: &ThemeTokens) {
+pub fn show_title_bar(parent: &mut egui::Ui, tokens: &ThemeTokens) {
     let ctx = &parent.ctx().clone();
     let maximized = is_maximized(ctx);
 
     egui::TopBottomPanel::top("megariver_title_bar")
+        .show_separator_line(false)
         .exact_height(TITLE_BAR_HEIGHT)
         .frame(
             egui::Frame::NONE
@@ -144,12 +146,26 @@ pub fn show_title_bar(parent: &mut egui::Ui, title: &str, tokens: &ThemeTokens) 
                 hand_pointer_to_compositor(ctx);
             }
 
+            // The mark keeps the logo colors whatever accent is chosen, so it always matches
+            // the taskbar icon (assets/megariver.svg).
+            let mark = Rect::from_center_size(
+                Pos2::new(bar.left() + 27.0, bar.center().y),
+                Vec2::splat(24.0),
+            );
+            ui.painter()
+                .rect_filled(mark, CornerRadius::same(7), MEGABASTERD_RED);
+            paint_icon(
+                ui.painter(),
+                mark.shrink(3.0),
+                IconKind::RiverMark,
+                Color32::BLACK,
+            );
             ui.painter().text(
-                Pos2::new(bar.left() + 14.0, bar.center().y),
+                Pos2::new(mark.right() + 10.0, bar.center().y),
                 egui::Align2::LEFT_CENTER,
-                title,
-                egui::FontId::proportional(12.5),
-                tokens.text_secondary,
+                "MegaRiver",
+                fonts::medium(ui.ctx(), tokens.px(15.0)),
+                tokens.text_primary,
             );
 
             let mut x = bar.right();
@@ -323,22 +339,6 @@ pub fn inject_pending_release(ctx: &egui::Context, raw: &mut egui::RawInput) {
     );
 }
 
-/// A hairline around the window so it stays distinct from same-colored windows behind it.
-/// Drawn over the outer edge of the panels themselves (Inside stroke on the app rect),
-/// so there is no space between border and content.
-pub fn paint_window_border(ctx: &egui::Context, tokens: &ThemeTokens) {
-    if is_maximized(ctx) {
-        return;
-    }
-    ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("window_border")))
-        .rect_stroke(
-            app_rect(ctx),
-            window_radius(ctx, tokens),
-            Stroke::new(1.0_f32, tokens.border),
-            egui::StrokeKind::Inside,
-        );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,7 +378,7 @@ mod tests {
                 let tokens = ThemeTokens::from_customization(&cfg);
                 tokens.apply_to_egui(ctx, &cfg);
                 show_root(ctx, &tokens, |root| {
-                    show_title_bar(root, "MegaRiver", &tokens);
+                    show_title_bar(root, &tokens);
                 });
             })
         };

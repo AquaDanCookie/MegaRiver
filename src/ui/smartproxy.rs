@@ -8,12 +8,12 @@ use crate::proxy::{
 use crate::services::quota::now;
 use crate::transfer::format_speed;
 use crate::ui::dialogs::{Confirm, Dialogs};
+use crate::ui::field::{self, FieldExt};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::widgets::{
-    card, cell, checkbox, count, date_time, fold, form_row, muted, named, page_title,
-    primary_button, problem, remaining, section_title,
+    card, cell, checkbox, choice, count, date_time, fold, form_row, muted, named, page_end,
+    page_title, primary_button, problem, remaining, section_title,
 };
-use crate::ui::FieldExt;
 use egui::{Align, RichText, Sense, Vec2};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -204,6 +204,7 @@ pub fn show_smartproxy_view(
             card(ui, tokens, |ui| {
                 pool_card(ui, cfg, pool, state, dialogs, &mut actions, tokens)
             });
+            page_end(ui);
         });
     actions
 }
@@ -351,7 +352,7 @@ fn behavior(
         let mut number = |ui: &mut egui::Ui, label, value: &mut u64, range, suffix: &str| {
             form_row(ui, tokens, label, |ui| {
                 let drag = egui::DragValue::new(value).range(range).suffix(suffix);
-                changed |= named(ui.add(drag), label).changed();
+                changed |= field::number(ui, drag, label).changed();
             });
         };
         number(
@@ -485,7 +486,7 @@ fn pool_card(
         let sp = &mut cfg.smart_proxy;
         muted(ui, tokens, "Test at once");
         let drag = egui::DragValue::new(&mut sp.parallel_tests).range(1..=100);
-        let mut changed = named(ui.add(drag), "Test at once").changed();
+        let mut changed = field::number(ui, drag, "Test at once").changed();
         changed |= checkbox(ui, tokens, &mut sp.test_blocked, "Also test blocked").changed();
         changed |= checkbox(
             ui,
@@ -514,7 +515,7 @@ fn pool_card(
             (ProxyFilter::Untested, "Untested"),
             (ProxyFilter::Blocked, "Blocked"),
         ] {
-            if ui.selectable_label(state.filter == f, label).clicked() {
+            if choice(ui, tokens, state.filter == f, label) {
                 state.filter = f;
             }
         }
@@ -608,7 +609,7 @@ fn proxy_row(
     };
 
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    let (buttons_w, rank_w) = (170.0, 64.0);
+    let (buttons_w, rank_w) = (tokens.scaled(220.0), 64.0);
     let state_w = (row.width() * 0.32).clamp(110.0, 280.0);
     let url_w = (row.width() - buttons_w - rank_w - state_w - 24.0).max(60.0);
     let col = |x: f32, w: f32| {
@@ -618,7 +619,9 @@ fn proxy_row(
     let state_rect = col(url_rect.right() + 8.0, state_w);
     let rank_rect = col(state_rect.right() + 8.0, rank_w);
     let shown = display_url(&e.url);
-    let address = RichText::new(&shown).size(12.5).color(tokens.text_primary);
+    let address = RichText::new(&shown)
+        .size(tokens.px(13.5))
+        .color(tokens.text_primary);
     cell(ui, url_rect, address, Align::Min).on_hover_text(shown);
     let mut tip = format!("{} ok, {} failed", s.successes, s.failures);
     if let Some(t) = s.last_checked {
@@ -627,7 +630,7 @@ fn proxy_row(
     if let Some(e) = error {
         tip.push_str(&format!("\n{e}"));
     }
-    let state = RichText::new(text).size(12.0).color(color);
+    let state = RichText::new(text).size(tokens.px(13.0)).color(color);
     cell(ui, state_rect, state, Align::Min).on_hover_text(tip);
     let stars = s.stars(now).unwrap_or(0);
     if stars > 0 {
@@ -640,7 +643,7 @@ fn proxy_row(
             let color = if i < stars {
                 tokens.success
             } else {
-                tokens.border
+                tokens.control
             };
             ui.painter().circle_filled(c, 3.5, color);
         }
@@ -656,7 +659,7 @@ fn proxy_row(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
             ui.spacing_mut().interact_size.y = height - 4.0;
-            let small = |t: &str| egui::Button::new(RichText::new(t).size(11.5));
+            let small = |t: &str| egui::Button::new(RichText::new(t).size(tokens.px(13.0)));
             if ui.add(small("Remove")).clicked() {
                 actions.push(SmartProxyAction::Remove(HashSet::from([e.url.clone()])));
             }
@@ -781,7 +784,7 @@ mod layout_tests {
     #[test]
     fn pool_row_lines_up_hints_are_dim_and_failures_stay_in_their_column() {
         let mut cfg = AppConfig::default();
-        cfg.ui.font_scale = 0.85;
+        cfg.ui.text_scale = 0.85;
         cfg.smart_proxy.manual_proxies = vec!["38.7.207.92:80".into()];
         let mut pool = SmartProxyPool::new(&cfg.smart_proxy, Default::default());
         let long = "Connect error: error sending request for url (https://g.api.mega.co.nz/): client error (Connect): tunnel error: failed to create underlying connection: tcp connect error: No route to host (os error 113)";

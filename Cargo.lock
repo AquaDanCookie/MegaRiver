@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "megariver"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -2371,6 +2371,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "winit",
  "zbus 5.19.0",
 ]
 

@@ -4,6 +4,8 @@ use crate::config::AppConfig;
 use crate::mega::links::extract_links;
 use crate::services::{Core, DownloadRequest};
 use crate::ui::folder_picker::{self, FolderPicker, PickerOutcome};
+use crate::ui::fonts;
+use crate::ui::icons::{icon_button, IconKind};
 use crate::ui::theme::ThemeTokens;
 use crate::ui::upload::UploadDialog;
 use crate::ui::widgets::{
@@ -225,13 +227,12 @@ impl Dialogs {
     }
 
     fn show_download(&mut self, ctx: &egui::Context, core: &Arc<Core>, tokens: &ThemeTokens) {
-        let mut open = true;
         let mut done = false;
         let cfg = core.cfg();
         let screen = ctx.screen_rect();
         let short = ctx.screen_rect().height() < 600.0;
         egui::Window::new("New Download")
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(true)
             .default_width(620.0)
@@ -239,6 +240,7 @@ impl Dialogs {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen.center())
             .show(ctx, |ui| {
+                done = window_title(ui, tokens, "New Download");
                 muted(
                     ui,
                     tokens,
@@ -261,7 +263,11 @@ impl Dialogs {
                         }
                     });
                 if let Some(note) = &self.note {
-                    ui.label(RichText::new(note).size(12.5).color(tokens.warning));
+                    ui.label(
+                        RichText::new(note)
+                            .size(tokens.px(13.5))
+                            .color(tokens.warning),
+                    );
                 }
                 form_row(ui, tokens, "Save to", |ui| {
                     if path_row(ui, &mut self.dir_text, "Download folder", true) {
@@ -358,7 +364,7 @@ impl Dialogs {
                     muted(ui, tokens, DLC_NOTE);
                 }
             });
-        if done || !open {
+        if done {
             self.close();
         }
     }
@@ -373,7 +379,7 @@ impl Dialogs {
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(&c.body)
-                            .size(13.0)
+                            .size(tokens.px(14.0))
                             .color(tokens.text_secondary),
                     );
                 });
@@ -427,7 +433,7 @@ impl Dialogs {
                     "Enter the current code from the authenticator app for {}.",
                     p.email
                 ))
-                .size(13.0)
+                .size(tokens.px(14.0))
                 .color(tokens.text_secondary),
             );
             if p.refused {
@@ -494,8 +500,8 @@ pub fn modal<R>(
     egui::Modal::new(egui::Id::new(("modal", id)))
         .frame(
             egui::Frame::NONE
-                .fill(tokens.surface)
-                .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                .fill(tokens.raised)
+                .shadow(tokens.shadow())
                 .corner_radius(CornerRadius::same(tokens.card_radius as u8))
                 .inner_margin(egui::Margin::same(20)),
         )
@@ -505,11 +511,26 @@ pub fn modal<R>(
         })
 }
 
+/// Title and close button at the top of a window. Returns true when it should close.
+pub fn window_title(ui: &mut egui::Ui, tokens: &ThemeTokens, title: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .font(fonts::medium(ui.ctx(), tokens.px(17.5)))
+                .color(tokens.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            icon_button(ui, IconKind::Close, "Close window", tokens).clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
 pub fn dialog_title(ui: &mut egui::Ui, tokens: &ThemeTokens, text: &str) {
     ui.label(
         RichText::new(text)
-            .size(16.0)
-            .strong()
+            .font(fonts::medium(ui.ctx(), tokens.px(17.5)))
             .color(tokens.text_primary),
     );
     ui.add_space(6.0);

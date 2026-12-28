@@ -44,6 +44,7 @@ jobs:
           dir="megariver-${version}-linux-x86_64"
           mkdir -p "$dir/assets"
           cp target/release/megariver install.sh README.md LICENSE "$dir/"
+          cp assets/fonts/LICENSE-*.txt "$dir/"
           cp assets/megariver.svg assets/megariver-256.png assets/megariver.desktop "$dir/assets/"
           tar czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"

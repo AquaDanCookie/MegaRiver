@@ -1,6 +1,8 @@
 pub mod accounts;
 pub mod dialogs;
+pub mod field;
 pub mod folder_picker;
+pub mod fonts;
 pub mod history;
 pub mod icons;
 pub mod outside;
@@ -18,15 +20,4 @@ pub mod upload;
 pub mod widgets;
 pub mod window_frame;
 
-/// egui hardcodes a 4x2 px text margin on every `TextEdit`, which leaves typed text
-/// pressed against the border. `.field()` swaps in the app-wide margin so fields line
-/// up with buttons (both resolve to roughly 33 px tall at the default text scale).
-pub trait FieldExt {
-    fn field(self) -> Self;
-}
-
-impl FieldExt for egui::TextEdit<'_> {
-    fn field(self) -> Self {
-        self.margin(theme::FIELD_MARGIN)
-    }
-}
+pub use field::FieldExt;

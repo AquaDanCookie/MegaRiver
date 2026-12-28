@@ -66,8 +66,8 @@ pub fn tree_row(
         (box_hovered, checkbox_clicked) = (b.hovered() || b.has_focus(), b.clicked());
         x += BOX + 8.0;
     }
-    let icon_rect = Rect::from_min_size(Pos2::new(x, rect.center().y - 8.0), Vec2::splat(16.0));
-    x += 16.0 + 8.0;
+    let icon_rect = Rect::from_min_size(Pos2::new(x, rect.center().y - 9.0), Vec2::splat(18.0));
+    x += 18.0 + 7.0;
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -87,31 +87,24 @@ pub fn tree_row(
             );
         }
         if let Some(open) = row.expanded {
+            // Solid triangle, pointing down when the folder is open and right when closed.
             let c = chevron.center();
-            let s = 3.5;
             let pts = if open {
-                vec![
-                    Pos2::new(c.x - s, c.y - s * 0.5),
-                    Pos2::new(c.x, c.y + s * 0.5),
-                    Pos2::new(c.x + s, c.y - s * 0.5),
-                ]
+                [(-4.5, -2.5), (4.5, -2.5), (0.0, 3.0)]
             } else {
-                vec![
-                    Pos2::new(c.x - s * 0.5, c.y - s),
-                    Pos2::new(c.x + s * 0.5, c.y),
-                    Pos2::new(c.x - s * 0.5, c.y + s),
-                ]
+                [(-2.5, -4.5), (3.0, 0.0), (-2.5, 4.5)]
             };
-            painter.add(egui::Shape::line(
-                pts,
-                Stroke::new(1.6_f32, tokens.text_secondary),
+            painter.add(egui::Shape::convex_polygon(
+                pts.map(|(x, y)| c + Vec2::new(x, y)).to_vec(),
+                tokens.text_secondary,
+                Stroke::NONE,
             ));
         }
         if let Some(check) = row.check {
             paint_check(painter, box_rect, check, box_hovered, tokens);
         }
         if row.expanded.is_some() {
-            paint_folder(painter, icon_rect, tokens.accent_text);
+            paint_icon(painter, icon_rect, IconKind::Folder, tokens.accent_text);
         } else {
             paint_icon(painter, icon_rect, IconKind::File, tokens.text_secondary);
         }
@@ -128,7 +121,7 @@ pub fn tree_row(
         for label in row.labels {
             let g = painter.layout_no_wrap(
                 label.clone(),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(tokens.px(12.5)),
                 tokens.text_primary,
             );
             let size = g.size() + Vec2::new(10.0, 4.0);
@@ -166,26 +159,6 @@ pub fn tree_row(
     }
 }
 
-/// Solid folder: a tab on the top left and the body below it.
-fn paint_folder(painter: &egui::Painter, r: Rect, color: egui::Color32) {
-    let (l, rt) = (r.left(), r.right());
-    let (t, b) = (r.top() + 1.5, r.bottom() - 1.5);
-    let h = b - t;
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(l, t),
-            Pos2::new(l + r.width() * 0.45, t + h * 0.4),
-        ),
-        CornerRadius::same(2),
-        color,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(Pos2::new(l, t + h * 0.2), Pos2::new(rt, b)),
-        CornerRadius::same(2),
-        color,
-    );
-}
-
 fn paint_check(
     painter: &egui::Painter,
     r: Rect,
@@ -195,18 +168,12 @@ fn paint_check(
 ) {
     let radius = CornerRadius::same((tokens.control_radius * 0.4).clamp(3.0, 5.0) as u8);
     if check == Check::None {
-        painter.rect_filled(r, radius, tokens.surface);
-        let border = if hovered {
-            tokens.accent_text
+        let fill = if hovered {
+            tokens.control_hover
         } else {
-            tokens.border
+            tokens.control
         };
-        painter.rect_stroke(
-            r,
-            radius,
-            Stroke::new(1.5_f32, border),
-            egui::StrokeKind::Inside,
-        );
+        painter.rect_filled(r, radius, fill);
         return;
     }
     let fill = if hovered {

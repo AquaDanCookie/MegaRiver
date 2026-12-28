@@ -11,13 +11,14 @@ use crate::services::update::{UpdateState, STATE};
 use crate::services::vault::KeyStore;
 use crate::services::{Core, UiEvent};
 use crate::ui::dialogs::{Confirm, Dialogs};
-use crate::ui::theme::{resolve_accent, ThemeTokens};
+use crate::ui::field::{self, FieldExt};
+use crate::ui::fonts;
+use crate::ui::theme::{best_text_on, blend, resolve_accent, shifted, ThemeTokens};
 use crate::ui::widgets::{
-    card, checkbox, count, danger_button, focus_first, form_row, muted, named, page_title,
-    path_row, primary_button, problem, secret_field, section_title, slider, tabs,
+    card, checkbox, choice, count, danger_button, focus_first, form_row, muted, named, page_end,
+    page_title, path_row, primary_button, problem, secret_field, section_title, slider, tabs,
 };
-use crate::ui::FieldExt;
-use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, RichText, Sense, Vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -81,7 +82,7 @@ impl Pending {
         }
         match &self.shown {
             Some(Ok(t)) => {
-                ui.label(RichText::new(t).size(12.5).color(tokens.success));
+                ui.label(RichText::new(t).size(tokens.px(13.5)).color(tokens.success));
             }
             Some(Err(e)) => problem(ui, tokens, e),
             None => {}
@@ -158,6 +159,7 @@ pub fn show_settings_view(
                 SettingsTab::Log => false,
                 SettingsTab::About => about_tab(ui, core, cfg, tokens),
             };
+            page_end(ui);
         });
     changed
 }
@@ -178,7 +180,7 @@ fn number<N: egui::emath::Numeric>(
 ) {
     form_row(ui, tokens, label, |ui| {
         let drag = egui::DragValue::new(value).range(range).suffix(suffix);
-        *changed |= named(ui.add(drag), label).changed();
+        *changed |= field::number(ui, drag, label).changed();
     });
 }
 
@@ -667,7 +669,7 @@ fn downloads_tab(
         if !hosts.is_empty() {
             ui.label(
                 RichText::new("These sites receive your MEGA session and can use the account.")
-                    .size(12.5)
+                    .size(tokens.px(13.5))
                     .color(tokens.warning),
             );
         }
@@ -957,7 +959,11 @@ fn proxy_tab(
         let mut remove = None;
         for (i, p) in g.profiles.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&p.name).strong().color(tokens.text_primary));
+                ui.label(
+                    RichText::new(&p.name)
+                        .font(fonts::medium(ui.ctx(), tokens.px(14.0)))
+                        .color(tokens.text_primary),
+                );
                 let url = normalize_proxy_url_with_scheme(&p.url, "http");
                 muted(ui, tokens, display_url(url.as_deref().unwrap_or(&p.url)));
                 if ui.button("Edit").clicked() {
@@ -986,7 +992,7 @@ fn proxy_tab(
             }
             return;
         };
-        ui.separator();
+        ui.add_space(8.0);
         form_row(ui, tokens, "Name", |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut d.name)
@@ -1212,7 +1218,11 @@ fn security_tab(ui: &mut egui::Ui, core: &Arc<Core>, state: &mut SettingsUi, tok
                 }
                 KeyStore::Password => "The key is protected by your master password.",
             };
-                ui.label(RichText::new(current).size(13.0).color(tokens.text_primary));
+                ui.label(
+                    RichText::new(current)
+                        .size(tokens.px(14.0))
+                        .color(tokens.text_primary),
+                );
                 ui.horizontal_wrapped(|ui| {
                     if store != KeyStore::Keyring {
                         let to = Some(KeyStore::Keyring);
@@ -1354,13 +1364,15 @@ fn log_tab(
     }
     card(ui, tokens, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        let font = egui::FontId::monospace(tokens.px(13.0));
+        let line_h = ui.fonts(|f| f.row_height(&font));
         // Follows new events until the user scrolls up.
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .show_rows(ui, 16.0, events.len(), |ui, range| {
+            .show_rows(ui, line_h, events.len(), |ui, range| {
                 for e in &events[range] {
-                    let line = RichText::new(e.line()).monospace().size(12.0);
+                    let line = RichText::new(e.line()).font(font.clone());
                     ui.add(
                         egui::Label::new(line.color(tokens.text_primary))
                             .wrap_mode(egui::TextWrapMode::Extend),
@@ -1440,156 +1452,90 @@ fn show_appearance_tab(
     let mut changed = false;
 
     card(ui, tokens, |ui| {
-        ui.label(
-            RichText::new("Theme & Accent")
-                .size(14.5)
-                .strong()
-                .color(tokens.text_primary),
-        );
-        ui.add_space(10.0);
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Mode:")
-                    .size(13.0)
-                    .color(tokens.text_secondary),
-            );
+        section_title(ui, tokens, "Color");
+        form_row(ui, tokens, "Theme", |ui| {
             for (mode, label) in [(ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")] {
-                if ui
-                    .selectable_label(ui_cfg.theme_mode == mode, label)
-                    .clicked()
-                {
+                if choice(ui, tokens, ui_cfg.theme_mode == mode, label) {
                     ui_cfg.theme_mode = mode;
                     changed = true;
                 }
             }
         });
 
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new("Accent color:")
-                .size(13.0)
-                .color(tokens.text_secondary),
-        );
-        ui.add_space(6.0);
-
         let is_dark = ui_cfg.theme_mode == ThemeMode::Dark;
-        ui.horizontal_wrapped(|ui| {
-            for preset in AccentPreset::PRESETS {
-                let swatch = resolve_accent(preset, ui_cfg.custom_accent_rgb, is_dark);
-                let selected = ui_cfg.accent_preset == preset;
-                if accent_swatch(ui, swatch, preset.label(), selected, tokens) {
-                    ui_cfg.accent_preset = preset;
-                    changed = true;
+        form_row(ui, tokens, "Accent", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for preset in AccentPreset::PRESETS {
+                    let swatch = resolve_accent(preset, ui_cfg.custom_accent_rgb, is_dark);
+                    let selected = ui_cfg.accent_preset == preset;
+                    if accent_swatch(ui, swatch, preset.label(), selected, tokens) {
+                        ui_cfg.accent_preset = preset;
+                        changed = true;
+                    }
                 }
-            }
-
-            let custom_color = Color32::from_rgb(
-                ui_cfg.custom_accent_rgb[0],
-                ui_cfg.custom_accent_rgb[1],
-                ui_cfg.custom_accent_rgb[2],
-            );
-            let mut rgb = [custom_color.r(), custom_color.g(), custom_color.b()];
+            });
+        });
+        form_row(ui, tokens, "Your own accent", |ui| {
+            let mut rgb = ui_cfg.custom_accent_rgb;
             let picker = ui.color_edit_button_srgb(&mut rgb);
+            // egui draws a square with a frame. Cover it with one that matches the buttons.
+            let [r, g, b] = rgb;
+            let color = Color32::from_rgb(r, g, b);
+            let color = if picker.hovered() {
+                shifted(color, best_text_on(color), 0.16)
+            } else {
+                color
+            };
+            ui.painter()
+                .rect_filled(picker.rect.expand(1.0), 0.0, tokens.surface);
+            ui.painter()
+                .rect_filled(picker.rect, tokens.control_radius, color);
+            if picker.has_focus() {
+                ui.painter().rect_stroke(
+                    picker.rect,
+                    tokens.control_radius,
+                    egui::Stroke::new(1.5_f32, tokens.text_primary),
+                    egui::StrokeKind::Outside,
+                );
+            }
             if named(picker, "Custom accent color").changed() {
                 ui_cfg.custom_accent_rgb = rgb;
                 ui_cfg.accent_preset = AccentPreset::Custom;
                 changed = true;
             }
-            ui.label(
-                RichText::new("Custom")
-                    .size(12.5)
-                    .color(tokens.text_secondary),
-            );
         });
     });
 
-    ui.add_space(12.0);
+    ui.add_space(8.0);
 
     card(ui, tokens, |ui| {
-        ui.label(
-            RichText::new("Layout & Surfaces")
-                .size(14.5)
-                .strong()
-                .color(tokens.text_primary),
-        );
-        ui.add_space(10.0);
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Row density:")
-                    .size(13.0)
-                    .color(tokens.text_secondary),
-            );
+        section_title(ui, tokens, "Layout");
+        form_row(ui, tokens, "Row density", |ui| {
             for d in [
                 DensityMode::Compact,
                 DensityMode::Standard,
                 DensityMode::Comfortable,
             ] {
-                if ui
-                    .selectable_label(ui_cfg.density == d, d.label())
-                    .clicked()
-                {
+                if choice(ui, tokens, ui_cfg.density == d, d.label()) {
                     ui_cfg.density = d;
                     changed = true;
                 }
             }
         });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Corner radius:")
-                    .size(13.0)
-                    .color(tokens.text_secondary),
-            );
+        form_row(ui, tokens, "Corners", |ui| {
             for c in [CornerStyle::Sharp, CornerStyle::Standard, CornerStyle::Soft] {
-                if ui
-                    .selectable_label(ui_cfg.corner_style == c, c.label())
-                    .clicked()
-                {
+                if choice(ui, tokens, ui_cfg.corner_style == c, c.label()) {
                     ui_cfg.corner_style = c;
                     changed = true;
                 }
             }
         });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Text scale:")
-                    .size(13.0)
-                    .color(tokens.text_secondary),
-            );
-            if slider(
-                ui,
-                tokens,
-                &mut ui_cfg.font_scale,
-                0.85..=1.25,
-                0.05,
-                2,
-                "x",
-                "Text scale",
-            )
-            .changed()
-            {
-                changed = true;
-            }
+        form_row(ui, tokens, "Text size", |ui| {
+            let (value, range) = (&mut ui_cfg.text_scale, 0.85..=1.25);
+            changed |= slider(ui, tokens, value, range, 0.05, 2, "x", "Text scale").changed();
         });
-
-        ui.add_space(8.0);
-        if checkbox(
-            ui,
-            tokens,
-            &mut ui_cfg.show_speed_graph,
-            "Show 60s speed graph in sidebar",
-        )
-        .changed()
-        {
-            changed = true;
-        }
-
-        ui.add_space(10.0);
+        let label = "Show 60s speed graph in sidebar";
+        changed |= checkbox(ui, tokens, &mut ui_cfg.show_speed_graph, label).changed();
         if ui.button("Reset Appearance to Defaults").clicked() {
             *ui_cfg = UiCustomization::default();
             changed = true;
@@ -1607,37 +1553,28 @@ fn accent_swatch(
     tokens: &ThemeTokens,
 ) -> bool {
     // Sized to the label so longer names like "MegaBasterd" don't run past the border.
-    let font = egui::FontId::proportional(12.0);
+    let font = egui::FontId::proportional(tokens.px(13.0));
     let text_w = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), tokens.text_primary)
         .size()
         .x;
-    let width = (26.0 + text_w + 12.0).max(76.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let width = 26.0 + text_w + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(width, ui.spacing().interact_size.y),
+        Sense::click(),
+    );
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
     });
-    let bg = if selected && resp.hovered() {
-        tokens.selected_hover()
-    } else if selected {
-        tokens.surface_selected
-    } else if resp.hovered() {
-        tokens.surface_hover
-    } else {
-        tokens.bg
+    let bg = match (selected, resp.hovered()) {
+        (true, true) => tokens.selected_hover(),
+        (true, false) => blend(tokens.surface, color, 0.28),
+        (false, true) => tokens.control_hover,
+        (false, false) => tokens.control,
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(tokens.control_radius as u8), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(tokens.control_radius as u8),
-        Stroke::new(
-            if selected { 1.5_f32 } else { 1.0_f32 },
-            if selected { color } else { tokens.border },
-        ),
-        egui::StrokeKind::Inside,
-    );
     let dot_center = egui::pos2(rect.left() + 14.0, rect.center().y);
     ui.painter().circle_filled(dot_center, 6.0, color);
     ui.painter().text(

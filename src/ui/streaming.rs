@@ -3,8 +3,11 @@
 use crate::services::Core;
 use crate::services::UiEvent;
 use crate::transfer::format_bytes;
+use crate::ui::fonts;
 use crate::ui::theme::ThemeTokens;
-use crate::ui::widgets::{card, count, muted, page_title, primary_button, problem, section_title};
+use crate::ui::widgets::{
+    card, count, muted, page_end, page_title, primary_button, problem, section_title,
+};
 use crate::ui::FieldExt;
 use egui::RichText;
 use std::sync::atomic::Ordering;
@@ -112,8 +115,8 @@ impl StreamingUi {
                         ),
                     );
                     for s in &list {
-                        ui.separator();
-                        let title = RichText::new(&s.name).strong().color(tokens.text_primary);
+                        ui.add_space(8.0);
+                        let title = RichText::new(&s.name).font(fonts::medium(ui.ctx(), tokens.px(14.0))).color(tokens.text_primary);
                         ui.add(egui::Label::new(title).truncate());
                         ui.horizontal(|ui| {
                             if ui.button("Copy Address").clicked() {
@@ -132,6 +135,7 @@ impl StreamingUi {
                         });
                     }
                 });
+                page_end(ui);
             });
     }
 }

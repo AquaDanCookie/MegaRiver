@@ -11,13 +11,7 @@ pub fn show_speed_sparkline(ui: &mut egui::Ui, history: &VecDeque<u64>, tokens: 
     }
 
     let painter = ui.painter();
-    painter.rect_filled(rect, tokens.control_radius, tokens.bg);
-    painter.rect_stroke(
-        rect,
-        tokens.control_radius,
-        Stroke::new(1.0_f32, tokens.border),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, tokens.control_radius, tokens.field);
 
     if history.len() < 2 {
         return;
@@ -40,7 +34,7 @@ pub fn show_speed_sparkline(ui: &mut egui::Ui, history: &VecDeque<u64>, tokens: 
     let stroke_color = if history.iter().any(|&v| v > 0) {
         tokens.accent
     } else {
-        tokens.border
+        tokens.control
     };
     painter.add(egui::Shape::line(
         points,
