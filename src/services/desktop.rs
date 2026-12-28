@@ -11,7 +11,7 @@ use windows as system;
 
 pub use system::{claim_instance, listen_for_launches, notify, release_instance};
 #[cfg(windows)]
-pub use windows::{answer_messages, show_fatal};
+pub use windows::{handle_messages, show_fatal};
 
 use super::Core;
 use crate::transfer::{format_speed, TransferKind, TransferStatus};

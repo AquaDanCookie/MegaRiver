@@ -372,19 +372,20 @@ pub fn release_instance() {
     }
 }
 
-/// Answers other programs while no window is open. Windows considers a thread that owns
-/// windows but ignores its messages frozen, and callers would wait for it.
-pub fn answer_messages() {
-    // SAFETY: only delivers messages that other threads sent to this one's windows.
+/// Handles window messages while no window is open. The closed window only leaves the
+/// screen once this runs, and Windows considers a thread that never does it frozen.
+pub fn handle_messages() {
+    // SAFETY: only passes this thread's own messages to its windows.
     unsafe {
         let mut message = zeroed();
-        PeekMessageW(
-            &mut message,
-            null_mut(),
-            0,
-            0,
-            PM_NOREMOVE | PM_QS_SENDMESSAGE,
-        );
+        // Limited, because a window that keeps asking to be drawn never runs out.
+        for _ in 0..100 {
+            if PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                return;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
 }
 

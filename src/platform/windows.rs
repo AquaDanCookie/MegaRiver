@@ -125,7 +125,11 @@ fn user_sid() -> Result<String> {
 }
 
 /// Runs `create` with access rules for this user and Windows itself, inheriting nothing.
-fn with_private_access<T>(create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result<T>) -> Result<T> {
+/// `flags` say whether files inside get the same rules.
+fn with_private_access<T>(
+    flags: &str,
+    create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result<T>,
+) -> Result<T> {
     static SID: OnceLock<String> = OnceLock::new();
     let sid = match SID.get() {
         Some(sid) => sid,
@@ -134,7 +138,7 @@ fn with_private_access<T>(create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result<T>
             SID.get_or_init(|| sid)
         }
     };
-    let rules = wide(format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"));
+    let rules = wide(format!("D:P(A;{flags};FA;;;{sid})(A;{flags};FA;;;SY)"));
     let mut descriptor = null_mut();
     // SAFETY: the descriptor stays valid until it is freed after `create` returned.
     unsafe {
@@ -160,7 +164,7 @@ fn with_private_access<T>(create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Result<T>
 /// Creates or empties a file only this user can read.
 pub fn create_private_file(path: &Path) -> Result<File> {
     let path = wide_path(path)?;
-    with_private_access(|access| {
+    with_private_access("", |access| {
         // SAFETY: the path ends in a zero, and the returned handle has no other owner.
         unsafe {
             let handle = CreateFileW(
@@ -184,7 +188,9 @@ pub fn create_private_file(path: &Path) -> Result<File> {
 pub fn create_private_dir(path: &Path) -> Result<()> {
     let path = wide_path(path)?;
     // SAFETY: the path ends in a zero.
-    with_private_access(|access| check(unsafe { CreateDirectoryW(path.as_ptr(), access) }))
+    with_private_access("OICI", |access| {
+        check(unsafe { CreateDirectoryW(path.as_ptr(), access) })
+    })
 }
 
 /// Creates the folder for a download's unfinished data. It keeps the access rules of the

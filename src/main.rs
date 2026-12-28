@@ -127,7 +127,7 @@ fn main() -> eframe::Result<()> {
                 break false;
             }
             #[cfg(windows)]
-            desktop::answer_messages();
+            desktop::handle_messages();
             std::thread::sleep(Duration::from_millis(150));
         };
         if !reopen {
